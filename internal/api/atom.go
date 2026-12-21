@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/soroworks/sorovault/internal/refresher"
 	"github.com/soroworks/sorovault/internal/store"
 )
 
@@ -81,7 +82,7 @@ func (s *Server) upgradesAtom(w http.ResponseWriter, r *http.Request) {
 
 	for _, upgrade := range page.Upgrades {
 		feed.Entries = append(feed.Entries, atomEntry{
-			ID:    fmt.Sprintf("urn:sorovault:upgrade:%s:%s:%s", upgrade.Network, upgrade.ContractID, upgrade.NewWasmHash),
+			ID:    refresher.UpgradeEventID(upgrade),
 			Title: fmt.Sprintf("%s upgraded on %s", upgrade.ContractID, upgrade.Network),
 			// RFC 4287 requires an RFC 3339 timestamp.
 			Updated: upgrade.ObservedAt.UTC().Format(time.RFC3339),

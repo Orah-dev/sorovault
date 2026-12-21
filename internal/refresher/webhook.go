@@ -198,7 +198,7 @@ func deliverWebhook(ctx context.Context, url string, secret string, change Chang
 	}
 	clientWithTimeout := client
 	if clientWithTimeout == nil {
-		clientWithTimeout = &http.Client{Timeout: timeoutFn}
+		clientWithTimeout = newGuardedWebhookClient(timeoutFn)
 	}
 
 	var lastErr error

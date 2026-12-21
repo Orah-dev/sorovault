@@ -570,7 +570,7 @@
         "operationId": "streamUpgrades",
         "parameters": [
           { "$ref": "#/components/parameters/network" },
-          { "name": "Last-Event-ID", "in": "header", "description": "Event ID of the last upgrade received (`urn:sorovault:upgrade:<network>:<contract_id>:<new_wasm_hash>`); missed upgrades since that event are replayed first.", "schema": { "type": "string" } }
+          { "name": "Last-Event-ID", "in": "header", "description": "Event ID of the last upgrade received (`urn:sorovault:upgrade:<network>:<contract_id>:<new_wasm_hash>:<observed_at>`); missed upgrades since that event are replayed first, up to a bounded history window.", "schema": { "type": "string" } }
         ],
         "responses": {
           "200": { "description": "A server-sent event stream of upgrade events.", "content": { "text/event-stream": { "schema": { "type": "string" } } } },
