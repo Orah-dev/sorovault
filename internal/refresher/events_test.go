@@ -257,20 +257,27 @@ func TestPollEventsWithoutASource(t *testing.T) {
 // guarded by a mutex so a test can flip it while FollowEvents is running.
 type failingFollower struct {
 	stellar.UpdateFollower
-	mu      sync.Mutex
-	failing bool
-	calls   int
+	mu        sync.Mutex
+	failing   bool
+	calls     int
+	successes int
 }
 
 func (f *failingFollower) ExecutableUpdates(ctx context.Context, from stellar.UpdatePosition, limit int) (*stellar.UpdatePage, error) {
+	// Hold the lock across the call so setFailing waits for an in-flight
+	// poll. Otherwise that poll could run after setFailing and still read
+	// an upgrade committed after the source was meant to be failing.
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls++
-	failing := f.failing
-	f.mu.Unlock()
-	if failing {
+	if f.failing {
 		return nil, errors.New("rpc down")
 	}
-	return f.UpdateFollower.ExecutableUpdates(ctx, from, limit)
+	page, err := f.UpdateFollower.ExecutableUpdates(ctx, from, limit)
+	if err == nil {
+		f.successes++
+	}
+	return page, err
 }
 
 func (f *failingFollower) setFailing(v bool) {
@@ -284,6 +291,12 @@ func (f *failingFollower) failedCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
+}
+
+func (f *failingFollower) successfulCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.successes
 }
 
 func TestFollowEvents(t *testing.T) {
@@ -322,6 +335,12 @@ func TestFollowEvents(t *testing.T) {
 				_, err := f.db.GetState(context.Background(), "refresher.events.testnet")
 				return err == nil
 			}, 5*time.Second, 5*time.Millisecond, "the follower establishes its position")
+
+			// The position is saved before the initial sweep runs. Wait for
+			// that sweep to finish and the loop to start polling, or the
+			// sweep can still pick up the upgrade while the source fails.
+			require.Eventually(t, func() bool { return follower.successfulCalls() >= 1 },
+				5*time.Second, 5*time.Millisecond, "the follower starts reading updates after its initial sweep")
 
 			if tt.failFirst {
 				follower.setFailing(true)
