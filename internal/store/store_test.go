@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/soroworks/sorovault/internal/model"
+	"github.com/soroworks/sorovault/internal/spec"
 	"github.com/soroworks/sorovault/internal/store"
 )
 
@@ -69,8 +71,9 @@ func postgresFactory(t *testing.T, url string) factory {
 
 	return func(t *testing.T) store.Store {
 		// Truncating rather than recreating keeps setup cheap; the cascade
-		// clears specs along with contracts.
-		_, err := pool.Exec(context.Background(), "TRUNCATE contracts CASCADE")
+		// clears specs along with contracts. Subscriptions stand alone, so
+		// they are named too.
+		_, err := pool.Exec(context.Background(), "TRUNCATE contracts, subscriptions, audit_log CASCADE")
 		require.NoError(t, err)
 
 		return store.NewPostgresFromPool(pool)
@@ -91,8 +94,44 @@ func iface(fnName string) *model.Interface {
 	}
 }
 
+func standardInterface() *model.Interface {
+	functions := make([]model.Function, 0, len(spec.SEP41.Functions))
+	for _, required := range spec.SEP41.Functions {
+		inputs := make([]model.Param, 0, len(required.Inputs))
+		for i, typ := range required.Inputs {
+			inputs = append(inputs, model.Param{Name: string(rune('a' + i)), Type: typ})
+		}
+		functions = append(functions, model.Function{Name: required.Name, Inputs: inputs, Outputs: append([]model.Type(nil), required.Outputs...)})
+	}
+	return &model.Interface{ABIVersion: model.ABIVersion, Functions: functions}
+}
+
 func contract(id, network, hash string) store.Contract {
 	return store.Contract{ContractID: id, Network: network, CurrentWasmHash: hash}
+}
+
+// unique returns the values with duplicates collapsed, so a walk's
+// completeness and the absence of repeats can be one assertion each.
+func unique(values []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, v := range values {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// pageIDs lists a page's contract IDs in arriving order, for asserting the
+// listing's rank.
+func pageIDs(p *store.ContractPage) []string {
+	out := make([]string, 0, len(p.Contracts))
+	for _, c := range p.Contracts {
+		out = append(out, c.ContractID)
+	}
+	return out
 }
 
 const (
@@ -101,6 +140,198 @@ const (
 )
 
 func runStoreSuite(t *testing.T, newStore factory) {
+	t.Run("subscriptions round-trip by secret", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		empty, err := s.ListSubscriptions(ctx)
+		require.NoError(t, err)
+		assert.NotNil(t, empty, "an empty listing is an empty list, not null")
+		assert.Empty(t, empty)
+
+		secret, err := s.Subscribe(ctx, "testnet", []string{idA, idB}, "https://hooks.example.test")
+		require.NoError(t, err)
+		other, err := s.Subscribe(ctx, "testnet", []string{idA}, "https://other.example.test")
+		require.NoError(t, err)
+		assert.NotEqual(t, secret, other, "every subscription gets its own secret")
+
+		sub, err := s.GetSubscription(ctx, secret)
+		require.NoError(t, err)
+		assert.Equal(t, "testnet", sub.Network)
+		assert.Equal(t, []string{idA, idB}, sub.ContractIDs)
+		assert.Equal(t, "https://hooks.example.test", sub.URL)
+		assert.True(t, sub.Active)
+
+		items, err := s.ListSubscriptions(ctx)
+		require.NoError(t, err)
+		require.Len(t, items, 2)
+		counts := map[string]int{}
+		for _, item := range items {
+			counts[item.ID] = item.Contracts
+		}
+		assert.Equal(t, map[string]int{secret: 2, other: 1}, counts)
+
+		require.NoError(t, s.MarkSubscriptionInactive(ctx, secret))
+		sub, err = s.GetSubscription(ctx, secret)
+		require.NoError(t, err)
+		assert.False(t, sub.Active)
+
+		require.NoError(t, s.Unsubscribe(ctx, secret))
+		_, err = s.GetSubscription(ctx, secret)
+		require.ErrorIs(t, err, store.ErrNotFound)
+		require.ErrorIs(t, s.Unsubscribe(ctx, secret), store.ErrNotFound)
+		require.ErrorIs(t, s.MarkSubscriptionInactive(ctx, secret), store.ErrNotFound)
+	})
+
+	t.Run("audit log records writes, filters and pages newest first", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		empty, err := s.ListAudit(ctx, store.AuditFilter{})
+		require.NoError(t, err)
+		assert.Zero(t, empty.Total)
+		assert.Empty(t, empty.Entries)
+
+		t1 := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
+		t2 := t1.Add(time.Minute)
+		t3 := t2.Add(time.Minute)
+
+		require.NoError(t, s.RecordAudit(ctx, store.AuditEntry{
+			Action:     store.AuditActionRegister,
+			Network:    "testnet",
+			ContractID: idA,
+			ClientIP:   "192.0.2.1",
+			TokenName:  "ci",
+			CreatedAt:  t1,
+		}))
+		require.NoError(t, s.RecordAudit(ctx, store.AuditEntry{
+			Action:     store.AuditActionUpdateSource,
+			Network:    "testnet",
+			ContractID: idA,
+			ClientIP:   "192.0.2.2",
+			TokenName:  "ops",
+			CreatedAt:  t2,
+		}))
+		require.NoError(t, s.RecordAudit(ctx, store.AuditEntry{
+			Action:     store.AuditActionRefresh,
+			Network:    "public",
+			ContractID: idB,
+			ClientIP:   "192.0.2.3",
+			CreatedAt:  t3,
+		}))
+
+		all, err := s.ListAudit(ctx, store.AuditFilter{})
+		require.NoError(t, err)
+		require.Equal(t, 3, all.Total)
+		require.Len(t, all.Entries, 3)
+		assert.Equal(t, store.AuditActionRefresh, all.Entries[0].Action, "newest entry comes first")
+		assert.Equal(t, store.AuditActionUpdateSource, all.Entries[1].Action)
+		assert.Equal(t, store.AuditActionRegister, all.Entries[2].Action)
+		assert.Equal(t, "ci", all.Entries[2].TokenName)
+		assert.Equal(t, "192.0.2.1", all.Entries[2].ClientIP)
+
+		// Filter by network, contract, and action.
+		byNet, err := s.ListAudit(ctx, store.AuditFilter{Network: "testnet"})
+		require.NoError(t, err)
+		assert.Equal(t, 2, byNet.Total)
+
+		byContract, err := s.ListAudit(ctx, store.AuditFilter{ContractID: idB})
+		require.NoError(t, err)
+		assert.Equal(t, 1, byContract.Total)
+
+		byAction, err := s.ListAudit(ctx, store.AuditFilter{Action: store.AuditActionUpdateSource})
+		require.NoError(t, err)
+		require.Equal(t, 1, byAction.Total)
+		assert.Equal(t, "ops", byAction.Entries[0].TokenName)
+
+		// Pagination and past-the-end total.
+		paged, err := s.ListAudit(ctx, store.AuditFilter{Limit: 1, Offset: 1})
+		require.NoError(t, err)
+		assert.Equal(t, 3, paged.Total)
+		require.Len(t, paged.Entries, 1)
+		assert.Equal(t, store.AuditActionUpdateSource, paged.Entries[0].Action)
+
+		past, err := s.ListAudit(ctx, store.AuditFilter{Offset: 50})
+		require.NoError(t, err)
+		assert.Equal(t, 3, past.Total)
+		assert.Empty(t, past.Entries)
+	})
+
+	t.Run("filters by exact implemented standard", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "token-hash"), standardInterface()))
+		require.NoError(t, s.Save(ctx, contract(idB, "testnet", "plain-hash"), iface("transfer")))
+
+		page, err := s.ListContracts(ctx, store.ListFilter{Implements: []string{"sep41"}})
+		require.NoError(t, err)
+		require.Equal(t, 1, page.Total)
+		require.Len(t, page.Contracts, 1)
+		assert.Equal(t, idA, page.Contracts[0].ContractID)
+		assert.Equal(t, []string{"sep41"}, page.Contracts[0].Implements)
+		assert.Equal(t, []string{"token"}, page.Contracts[0].Tags,
+			"detected token contracts are tagged automatically")
+	})
+
+	t.Run("tags are validated, filtered, preserved across refresh and exported", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "hash1"), iface("swap")))
+		require.NoError(t, s.Save(ctx, contract(idB, "testnet", "hash2"), standardInterface()))
+
+		// Token contract is auto-tagged "token".
+		gotB, err := s.GetContract(ctx, "testnet", idB)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"token"}, gotB.Tags)
+
+		// SetTags normalizes to lowercase, deduplicates and sorts.
+		require.NoError(t, s.SetTags(ctx, "testnet", idA, []string{"DEX", "Amm", "dex"}))
+		gotA, err := s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"amm", "dex"}, gotA.Tags)
+
+		// Refresh preserves existing tags.
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "hash3"), iface("swap_v2")))
+		gotA, err = s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"amm", "dex"}, gotA.Tags, "refresh must preserve tags")
+
+		// Filtering by single and multiple tags (case-insensitive).
+		page, err := s.ListContracts(ctx, store.ListFilter{Tags: []string{"DEX"}})
+		require.NoError(t, err)
+		require.Equal(t, 1, page.Total)
+		assert.Equal(t, idA, page.Contracts[0].ContractID)
+
+		page, err = s.ListContracts(ctx, store.ListFilter{Tags: []string{"amm", "dex"}})
+		require.NoError(t, err)
+		require.Equal(t, 1, page.Total)
+
+		page, err = s.ListContracts(ctx, store.ListFilter{Tags: []string{"amm", "token"}})
+		require.NoError(t, err)
+		assert.Zero(t, page.Total)
+
+		// Snapshot export/import preserves tags.
+		snap, err := s.Export(ctx)
+		require.NoError(t, err)
+		other := newStore(t)
+		_, importErr := other.Import(ctx, snap, false)
+		require.NoError(t, importErr)
+		importedA, err := other.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"amm", "dex"}, importedA.Tags)
+
+		// Clearing tags.
+		require.NoError(t, s.SetTags(ctx, "testnet", idA, []string{}))
+		gotA, err = s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.Empty(t, gotA.Tags)
+
+		// Invalid tags and unknown contracts are rejected.
+		assert.ErrorIs(t, s.SetTags(ctx, "testnet", idA, []string{""}), store.ErrInvalidTag)
+		assert.ErrorIs(t, s.SetTags(ctx, "testnet", idA, []string{"bad tag!"}), store.ErrInvalidTag)
+		assert.ErrorIs(t, s.SetTags(ctx, "testnet", "CDZZNOPE", []string{"dex"}), store.ErrNotFound)
+	})
 	t.Run("catalogued wasm does not require a contract", func(t *testing.T) {
 		s := newStore(t)
 		ctx := context.Background()
@@ -142,6 +373,154 @@ func runStoreSuite(t *testing.T, newStore factory) {
 		got, err = s.GetContract(ctx, "testnet", idA)
 		require.NoError(t, err)
 		assert.Equal(t, "https://github.com/example/repo", got.SourceURL, "refresh must preserve source metadata")
+
+		require.NoError(t, s.UpdateName(ctx, "testnet", idA, "  Example Token  "))
+		got, err = s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.Equal(t, "Example Token", got.Name, "name is trimmed and persisted")
+
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "hash2"), iface("balance")))
+		got, err = s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.Equal(t, "Example Token", got.Name, "a refresh with an empty name must not clear the existing name")
+
+		assert.ErrorIs(t, s.UpdateName(ctx, "testnet", idA, "bad\x00name"), store.ErrInvalidName)
+		assert.ErrorIs(t, s.UpdateName(ctx, "testnet", idB, "Missing"), store.ErrNotFound)
+	})
+
+	t.Run("names round-trip and survive a refresh", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		named := contract(idA, "testnet", "hash1")
+		named.Name = "Example Token"
+		require.NoError(t, s.Save(ctx, named, iface("balance")))
+
+		got, err := s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.Equal(t, "Example Token", got.Name, "a name passed to Save is stored")
+
+		// A refresh saves with an empty name, which must keep the
+		// existing one rather than clear it — both for an unchanged
+		// contract and for an upgrade.
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "hash1"), iface("balance")))
+		got, err = s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.Equal(t, "Example Token", got.Name, "a refresh must not clear the name")
+
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "hash2"), iface("balance")))
+		got, err = s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.Equal(t, "Example Token", got.Name, "an upgrade must not clear the name")
+
+		require.NoError(t, s.SetName(ctx, "testnet", idA, "Renamed Token"))
+		got, err = s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.Equal(t, "Renamed Token", got.Name, "SetName replaces the name")
+
+		page, err := s.ListContracts(ctx, store.ListFilter{Query: "renamed"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{idA}, pageIDs(page), "search matches the name")
+		require.Len(t, page.Contracts, 1)
+		assert.Equal(t, "Renamed Token", page.Contracts[0].Name, "listings carry the name")
+
+		snapshot, err := s.Export(ctx)
+		require.NoError(t, err)
+		require.Len(t, snapshot.Contracts, 1)
+		assert.Equal(t, "Renamed Token", snapshot.Contracts[0].Contract.Name, "exports carry the name")
+
+		assert.ErrorIs(t, s.SetName(ctx, "testnet", idB, "Nobody"), store.ErrNotFound)
+		assert.ErrorIs(t, s.SetName(ctx, "public", idA, "Wrong network"), store.ErrNotFound,
+			"a name is set on one network only")
+	})
+
+	t.Run("a deprecation mark survives refresh and clears cleanly", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "hash1"), iface("balance")))
+		require.NoError(t, s.Save(ctx, contract(idB, "testnet", "hash2"), iface("balance")))
+
+		require.NoError(t, s.SetDeprecation(ctx, "testnet", idA, idB, "Move voting to the replacement."))
+		got, err := s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		require.NotNil(t, got.DeprecatedSince, "the mark carries the moment it was set")
+		assert.Equal(t, idB, got.Successor)
+		assert.Equal(t, "Move voting to the replacement.", got.DeprecationNote)
+
+		// A refresh does not revisit the mark: a contract being live on
+		// the network says nothing about whether it should still be used.
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "hash3"), iface("balance-v2")))
+		got, err = s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.NotNil(t, got.DeprecatedSince, "a refresh does not un-deprecate a contract")
+		assert.Equal(t, idB, got.Successor)
+
+		// Without a successor or note, only the timestamp is set.
+		require.NoError(t, s.Save(ctx, contract(idB, "testnet", "hash2"), iface("balance")))
+		require.NoError(t, s.ClearDeprecation(ctx, "testnet", idB))
+		require.NoError(t, s.SetDeprecation(ctx, "testnet", idB, "", ""))
+		got, err = s.GetContract(ctx, "testnet", idB)
+		require.NoError(t, err)
+		assert.NotNil(t, got.DeprecatedSince)
+		assert.Empty(t, got.Successor)
+		assert.Empty(t, got.DeprecationNote)
+
+		// Clearing drops the whole mark.
+		require.NoError(t, s.ClearDeprecation(ctx, "testnet", idA))
+		got, err = s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.Nil(t, got.DeprecatedSince)
+		assert.Empty(t, got.Successor)
+		assert.Empty(t, got.DeprecationNote)
+
+		// Unknown contracts are not silently marked.
+		err = s.SetDeprecation(ctx, "testnet", "CDZZNOPE", "", "")
+		assert.ErrorIs(t, err, store.ErrNotFound)
+		err = s.ClearDeprecation(ctx, "testnet", "CDZZNOPE")
+		assert.ErrorIs(t, err, store.ErrNotFound)
+	})
+
+	t.Run("a deprecation mark rides listings, exports and imports", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "hash1"), iface("balance")))
+		require.NoError(t, s.Save(ctx, contract(idB, "testnet", "hash2"), iface("balance")))
+		require.NoError(t, s.SetDeprecation(ctx, "testnet", idB, idA, "Move over."))
+
+		page, err := s.ListContracts(ctx, store.ListFilter{Network: "testnet"})
+		require.NoError(t, err)
+		require.Equal(t, 2, page.Total)
+		for _, c := range page.Contracts {
+			if c.ContractID != idB {
+				assert.Nil(t, c.DeprecatedSince, idA+" is still in active use")
+				continue
+			}
+			assert.NotNil(t, c.DeprecatedSince, "the listing carries the mark")
+			assert.Equal(t, idA, c.Successor)
+			assert.Equal(t, "Move over.", c.DeprecationNote)
+		}
+
+		before, err := s.Export(ctx)
+		require.NoError(t, err)
+		for _, cs := range before.Contracts {
+			if cs.Contract.ContractID == idB {
+				require.NotNil(t, cs.Contract.DeprecatedSince, "the snapshot carries the mark")
+				assert.Equal(t, idA, cs.Contract.Successor)
+				assert.Equal(t, "Move over.", cs.Contract.DeprecationNote)
+			}
+		}
+
+		// A fresh store restores the whole mark.
+		other := newStore(t)
+		_, importErr := other.Import(ctx, before, false)
+		require.NoError(t, importErr)
+		got, err := other.GetContract(ctx, "testnet", idB)
+		require.NoError(t, err)
+		require.NotNil(t, got.DeprecatedSince)
+		assert.Equal(t, idA, got.Successor)
+		assert.Equal(t, "Move over.", got.DeprecationNote)
 	})
 
 	t.Run("missing rows report ErrNotFound", func(t *testing.T) {
@@ -304,6 +683,153 @@ func runStoreSuite(t *testing.T, newStore factory) {
 		assert.Equal(t, 2, past.Total, "paging past the end still reports the true total")
 	})
 
+	t.Run("cursor pagination walks every contract exactly once", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		idC := idA[:len(idA)-1] + "X"
+		for _, id := range []string{idA, idB, idC} {
+			require.NoError(t, s.Save(ctx, contract(id, "testnet", "h1"), iface("f")))
+		}
+
+		// One contract per page, so every page boundary is exercised.
+		var seen []string
+		cursor := ""
+		for {
+			page, err := s.ListContracts(ctx, store.ListFilter{Limit: 1, Cursor: cursor})
+			require.NoError(t, err)
+			for _, c := range page.Contracts {
+				seen = append(seen, c.Network+"/"+c.ContractID)
+			}
+			if page.Next == "" {
+				break
+			}
+			cursor = page.Next
+		}
+		require.Len(t, seen, 3, "the walk reaches every contract")
+		assert.Len(t, unique(seen), 3, "no contract repeats across page boundaries")
+
+		// And the whole listing matches walking by offset.
+		offsetList, err := s.ListContracts(ctx, store.ListFilter{Limit: store.MaxLimit})
+		require.NoError(t, err)
+		var listed []string
+		for _, c := range offsetList.Contracts {
+			listed = append(listed, c.Network+"/"+c.ContractID)
+		}
+		assert.Equal(t, listed, seen, "a cursor walk covers the same rows in the same order")
+	})
+
+	t.Run("a contract added while a client pages is never repeated", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		idC := idA[:len(idA)-1] + "X"
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "h1"), iface("f")))
+		require.NoError(t, s.Save(ctx, contract(idB, "testnet", "h1"), iface("f")))
+
+		firstPage, err := s.ListContracts(ctx, store.ListFilter{Limit: 1})
+		require.NoError(t, err)
+		require.NotEmpty(t, firstPage.Next, "two contracts over a limit of one leave a next page")
+
+		// The arrival the offset walk trips over: the fresh row shifts
+		// every page after it down by one, and the row at the boundary is
+		// returned twice. A cursor walk has no positions to shift, so the
+		// rows must not double up no matter where the newcomer sorts.
+		require.NoError(t, s.Save(ctx, contract(idC, "testnet", "h1"), iface("f")))
+
+		walked := []string{firstPage.Contracts[0].Network + "/" + firstPage.Contracts[0].ContractID}
+		cursor := firstPage.Next
+		for {
+			page, err := s.ListContracts(ctx, store.ListFilter{Limit: 1, Cursor: cursor})
+			require.NoError(t, err)
+			for _, c := range page.Contracts {
+				walked = append(walked, c.Network+"/"+c.ContractID)
+			}
+			if page.Next == "" {
+				break
+			}
+			cursor = page.Next
+		}
+
+		// Every contract the walk started with is still reached — where it
+		// sits on the page or after it — and none of them twice. Whether
+		// the newcomer itself is inside this walk depends on where its
+		// refresh time sorts it against the cursor, so its turn is
+		// asserted on a walk that starts after it exists.
+		for _, want := range []string{"testnet/" + idA, "testnet/" + idB} {
+			assert.Contains(t, walked, want, "the walk that started before the arrival still reaches it")
+		}
+		assert.Len(t, unique(walked), len(walked), "nothing repeats")
+
+		// And a walk that starts after the arrival covers everything
+		// — the newcomer included — exactly once.
+		var settled []string
+		cursor = ""
+		for {
+			page, err := s.ListContracts(ctx, store.ListFilter{Limit: 2, Cursor: cursor})
+			require.NoError(t, err)
+			for _, c := range page.Contracts {
+				settled = append(settled, c.Network+"/"+c.ContractID)
+			}
+			if page.Next == "" {
+				break
+			}
+			cursor = page.Next
+		}
+		require.Len(t, settled, 3, "the newcomer is in the walk that started after it exists")
+		assert.Len(t, unique(settled), 3, "and exactly once")
+	})
+
+	t.Run("the same contract on two networks pages without a gap", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		// One contract ID registered on two networks refreshes in the same
+		// instant: the listing's network tiebreak keeps a cursor from
+		// seeing one of the two twice or never.
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "h1"), iface("f")))
+		require.NoError(t, s.Save(ctx, contract(idA, "mainnet", "h1"), iface("f")))
+
+		var seen []string
+		cursor := ""
+		for {
+			page, err := s.ListContracts(ctx, store.ListFilter{Limit: 1, Cursor: cursor})
+			require.NoError(t, err)
+			for _, c := range page.Contracts {
+				seen = append(seen, c.Network)
+			}
+			if page.Next == "" {
+				break
+			}
+			cursor = page.Next
+		}
+		assert.ElementsMatch(t, []string{"testnet", "mainnet"}, seen,
+			"both rows of the ID are reached exactly once")
+	})
+
+	t.Run("a malformed cursor is rejected", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		_, err := s.ListContracts(ctx, store.ListFilter{Cursor: "not-a-cursor"})
+		assert.ErrorIs(t, err, store.ErrMalformedCursor)
+
+		// Valid base64 around the wrong document is the same failure.
+		blank := base64.RawURLEncoding.EncodeToString([]byte(`{"x":1}`))
+		_, err = s.ListContracts(ctx, store.ListFilter{Cursor: blank})
+		assert.ErrorIs(t, err, store.ErrMalformedCursor)
+	})
+
+	t.Run("a cursor and an offset are exclusive", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		_, err := s.ListContracts(ctx, store.ListFilter{Limit: 1, Offset: 1, Cursor: "not-a-cursor"})
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, store.ErrMalformedCursor,
+			"the contradiction is reported before the cursor is even read")
+	})
+
 	t.Run("search is case-insensitive", func(t *testing.T) {
 		s := newStore(t)
 		ctx := context.Background()
@@ -337,6 +863,119 @@ func runStoreSuite(t *testing.T, newStore factory) {
 		require.Equal(t, 1, page.Total)
 		assert.Equal(t, []string{"Voted", "vote"}, page.Contracts[0].Matches,
 			"events are searchable too")
+	})
+
+	t.Run("search matches doc comments when no name does", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		mint := iface("mint")
+		mint.Functions[0].Doc = "Mints new tokens to a recipient and emits a Minted event."
+		burn := iface("burn")
+		burn.Functions[0].Doc = "Burns tokens from the caller."
+		receipt := model.Struct{
+			Name: "BurnReceipt", Fields: []model.StructField{},
+			Doc: "Records who initiated the burn.",
+		}
+		burn.Types.Structs = append(burn.Types.Structs, receipt)
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "h1"), mint))
+		require.NoError(t, s.Save(ctx, contract(idB, "testnet", "h2"), burn))
+
+		page, err := s.ListContracts(ctx, store.ListFilter{Query: "recipient"})
+		require.NoError(t, err)
+		require.Equal(t, 1, page.Total, "a word only a function's doc carries is searchable")
+		assert.Equal(t, idA, page.Contracts[0].ContractID)
+		assert.Empty(t, page.Contracts[0].Matches, "a doc match is not a symbol match")
+
+		page, err = s.ListContracts(ctx, store.ListFilter{Query: "initiated"})
+		require.NoError(t, err)
+		require.Equal(t, 1, page.Total, "a word only a type's doc carries is searchable")
+		assert.Equal(t, idB, page.Contracts[0].ContractID)
+
+		page, err = s.ListContracts(ctx, store.ListFilter{Query: "recipient tokens"})
+		require.NoError(t, err)
+		require.Equal(t, 1, page.Total, "every word of the query must be found in the docs")
+
+		page, err = s.ListContracts(ctx, store.ListFilter{Query: "recipient nowhere"})
+		require.NoError(t, err)
+		assert.Zero(t, page.Total, "one missing word rules the doc out")
+
+		page, err = s.ListContracts(ctx, store.ListFilter{Query: "%%%!!!"})
+		require.NoError(t, err)
+		assert.Zero(t, page.Total, "a query with nothing word-like in it matches no doc")
+
+		page, err = s.ListContracts(ctx, store.ListFilter{Query: "min"})
+		require.Equal(t, 1, page.Total, "a query both a symbol and a doc carry ranks as a name hit")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"mint"}, page.Contracts[0].Matches,
+			"a doc hit that also names a symbol still reports the symbol match")
+	})
+
+	t.Run("a name match ranks ahead of a doc match", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		// The doc-only contract is saved second, so it refreshed last and
+		// would sort in front on refresh time alone; the listing ranks the
+		// symbol hit ahead of it regardless.
+		documented := iface("send")
+		documented.Functions[0].Doc = "Sends value across chains via a swap."
+		require.NoError(t, s.Save(ctx, contract(idB, "testnet", "h2"), iface("swap")))
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "h1"), documented))
+
+		page, err := s.ListContracts(ctx, store.ListFilter{Query: "swap"})
+		require.NoError(t, err)
+		require.Equal(t, 2, page.Total)
+		assert.Equal(t, []string{idB, idA}, pageIDs(page),
+			"the symbol hit is listed first even though the doc hit refreshed last")
+	})
+
+	t.Run("a cursor walk with a query crosses the rank boundary", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		documented := iface("send")
+		documented.Functions[0].Doc = "Sends value across chains via a swap."
+		require.NoError(t, s.Save(ctx, contract(idB, "testnet", "h2"), iface("swap")))
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "h1"), documented))
+
+		var seen []string
+		cursor := ""
+		for {
+			page, err := s.ListContracts(ctx, store.ListFilter{Query: "swap", Limit: 1, Cursor: cursor})
+			require.NoError(t, err)
+			for _, c := range page.Contracts {
+				seen = append(seen, c.ContractID)
+			}
+			if page.Next == "" {
+				break
+			}
+			cursor = page.Next
+		}
+		require.Len(t, unique(seen), 2, "the walk reaches both tiers of the listing")
+		assert.Equal(t, idB, seen[0], "the name tier is walked first")
+		assert.Equal(t, idA, seen[1], "the doc tier is walked second")
+	})
+
+	t.Run("doc search uses only the current interface", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		oldVersion := iface("mint")
+		oldVersion.Functions[0].Doc = "Mints tokens at a discount while the sale is on."
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "h1"), oldVersion))
+
+		page, err := s.ListContracts(ctx, store.ListFilter{Query: "discount"})
+		require.NoError(t, err)
+		require.Equal(t, 1, page.Total)
+
+		upgraded := iface("mint")
+		upgraded.Functions[0].Doc = "Mints tokens to a recipient."
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "h2"), upgraded))
+
+		page, err = s.ListContracts(ctx, store.ListFilter{Query: "discount"})
+		require.NoError(t, err)
+		assert.Zero(t, page.Total, "a doc removed by an upgrade must stop matching")
 	})
 
 	t.Run("search uses only the current interface", func(t *testing.T) {
@@ -383,6 +1022,65 @@ func runStoreSuite(t *testing.T, newStore factory) {
 		require.NoError(t, err)
 		assert.Empty(t, page.Contracts)
 		assert.Equal(t, 2, page.Total)
+	})
+
+	// Trigram indexes cannot narrow a query under three characters, so
+	// Postgres reads more of the table for these. The results must not
+	// change: each source (ID, name, symbol) still matches on its own.
+	t.Run("one- and two-character queries still match", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		// Every letter, and most digits, appear in idA or idB, so the
+		// queries that must hit only a symbol or a name use 8 and 9, which
+		// appear in neither ID.
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "h1"), iface("mint_88")))
+		require.NoError(t, s.Save(ctx, contract(idB, "testnet", "h2"), iface("burn")))
+		require.NoError(t, s.SetName(ctx, "testnet", idB, "vault 99"))
+
+		for _, tc := range []struct {
+			query string
+			want  []string
+		}{
+			{"8", []string{idA}},       // symbol only
+			{"88", []string{idA}},      // symbol only
+			{"9", []string{idB}},       // name only
+			{"99", []string{idB}},      // name only
+			{"pa", []string{idA}},      // ID only, any case
+			{"cd", []string{idA, idB}}, // every ID
+			{"zz", []string{idA, idB}}, // every ID
+			{"0", []string{}},          // nowhere
+			{"u", []string{idA, idB}},  // ID of one, name and symbol of the other
+		} {
+			page, err := s.ListContracts(ctx, store.ListFilter{Query: tc.query})
+			require.NoError(t, err, tc.query)
+			assert.ElementsMatch(t, tc.want, pageIDs(page), "query %q", tc.query)
+			assert.Equal(t, len(tc.want), page.Total, "query %q", tc.query)
+		}
+	})
+
+	// Postgres finds candidates for a query in separate passes over the ID
+	// and name, the symbols, and the docs. A contract that matches in all of
+	// them must still be listed, and counted, exactly once.
+	t.Run("a contract matching in every field is listed once", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		everywhere := iface("cdzzx_claim")
+		everywhere.Functions[0].Doc = "Cdzzx claims are paid out here."
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "h1"), everywhere))
+		require.NoError(t, s.SetName(ctx, "testnet", idA, "cdzzx pool"))
+		require.NoError(t, s.Save(ctx, contract(idB, "testnet", "h2"), iface("other")))
+
+		page, err := s.ListContracts(ctx, store.ListFilter{Query: "cdzzx"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{idA}, pageIDs(page))
+		assert.Equal(t, 1, page.Total)
+
+		page, err = s.ListContracts(ctx, store.ListFilter{Query: "claim"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{idA}, pageIDs(page), "a symbol and a doc match together count once")
+		assert.Equal(t, 1, page.Total)
 	})
 
 	t.Run("wildcards in a query are literal", func(t *testing.T) {
@@ -551,6 +1249,100 @@ func runStoreSuite(t *testing.T, newStore factory) {
 		page, err := s.ListContracts(ctx, store.ListFilter{Limit: 10_000})
 		require.NoError(t, err)
 		assert.Len(t, page.Contracts, 1, "an oversized limit must be clamped, not rejected")
+	})
+
+	t.Run("origin is recorded and survives a save", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "hash1"), iface("a")))
+
+		got, err := s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.Empty(t, got.Creator, "an origin nobody recorded is unknown")
+		assert.Zero(t, got.CreatedLedger)
+
+		require.NoError(t, s.SetOrigin(ctx, "testnet", idA, "GDKYNFLCSIELXMVTS6F76CZBEGDPNZ5OSCXRBDP3R3GPPGMJ4Y4CJHCH", 5342891))
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "hash2"), iface("b")))
+
+		got, err = s.GetContract(ctx, "testnet", idA)
+		require.NoError(t, err)
+		assert.Equal(t, "GDKYNFLCSIELXMVTS6F76CZBEGDPNZ5OSCXRBDP3R3GPPGMJ4Y4CJHCH", got.Creator)
+		assert.Equal(t, uint32(5342891), got.CreatedLedger, "an upgrade must not forget who deployed the contract")
+
+		assert.ErrorIs(t, s.SetOrigin(ctx, "testnet", idB, "G", 1), store.ErrNotFound)
+	})
+
+	t.Run("verification is recorded, listed and survives a save", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "hash1"), iface("a")))
+		assert.False(t, mustContract(t, s, idA).Verified())
+
+		at := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
+		require.NoError(t, s.SetVerified(ctx, "testnet", idA, "ZK Vote", "https://github.com/example/zkvote",
+			"0123456789abcdef0123456789abcdef01234567",
+			store.Verification{Publisher: "GPUBLISHER", VerifiedAt: at, WasmHash: "hash1"}))
+
+		got := mustContract(t, s, idA)
+		assert.True(t, got.Verified())
+		assert.Equal(t, "GPUBLISHER", got.VerifiedBy)
+		assert.Equal(t, "hash1", got.VerifiedWasmHash)
+		assert.True(t, at.Equal(*got.VerifiedAt))
+		assert.Equal(t, "ZK Vote", got.Name)
+		assert.Equal(t, "https://github.com/example/zkvote", got.SourceURL)
+
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "hash2"), iface("b")))
+		got = mustContract(t, s, idA)
+		assert.True(t, got.Verified(), "an upgrade keeps the verification, pinned to the version it was made for")
+		assert.Equal(t, "hash1", got.VerifiedWasmHash)
+		assert.Equal(t, "hash2", got.CurrentWasmHash)
+
+		page, err := s.ListContracts(ctx, store.ListFilter{Network: "testnet"})
+		require.NoError(t, err)
+		require.Len(t, page.Contracts, 1)
+		assert.True(t, page.Contracts[0].Verified())
+
+		assert.ErrorIs(t, s.SetVerified(ctx, "testnet", idB, "n", "https://x.example", "", store.Verification{Publisher: "G", VerifiedAt: at}), store.ErrNotFound)
+	})
+
+	t.Run("origin and verification round trip through a snapshot", func(t *testing.T) {
+		src := newStore(t)
+		ctx := context.Background()
+		require.NoError(t, src.Save(ctx, contract(idA, "testnet", "hash1"), iface("a")))
+		require.NoError(t, src.SetOrigin(ctx, "testnet", idA, "GCREATOR", 77))
+		require.NoError(t, src.SetVerified(ctx, "testnet", idA, "N", "https://x.example", "",
+			store.Verification{Publisher: "GCREATOR", VerifiedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), WasmHash: "hash1"}))
+
+		snapshot, err := src.Export(ctx)
+		require.NoError(t, err)
+
+		dst := newStore(t)
+		_, importErr := dst.Import(ctx, snapshot, false)
+		require.NoError(t, importErr)
+		got := mustContract(t, dst, idA)
+		assert.Equal(t, "GCREATOR", got.Creator)
+		assert.Equal(t, uint32(77), got.CreatedLedger)
+		assert.Equal(t, "GCREATOR", got.VerifiedBy)
+		assert.Equal(t, "hash1", got.VerifiedWasmHash)
+		require.NotNil(t, got.VerifiedAt)
+	})
+
+	t.Run("state is stored and replaced", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		// State is not part of the per-test reset, so the key is unique to
+		// this run rather than assumed to be absent.
+		k := fmt.Sprintf("test.%d", time.Now().UnixNano())
+
+		_, err := s.GetState(ctx, k)
+		assert.ErrorIs(t, err, store.ErrNotFound)
+
+		require.NoError(t, s.SetState(ctx, k, "one"))
+		require.NoError(t, s.SetState(ctx, k, "two"))
+		got, err := s.GetState(ctx, k)
+		require.NoError(t, err)
+		assert.Equal(t, "two", got)
 	})
 
 	t.Run("saving a nil interface is rejected", func(t *testing.T) {
@@ -744,7 +1536,10 @@ func runStoreSuite(t *testing.T, newStore factory) {
 		require.NoError(t, err)
 		require.Zero(t, empty.Total)
 
-		require.NoError(t, s.Import(ctx, before, false))
+		sum, err := s.Import(ctx, before, false)
+		require.NoError(t, err)
+		assert.Equal(t, 2, sum.Added, "an empty registry receives every contract")
+		assert.Zero(t, sum.Skipped)
 
 		after, err := s.Export(ctx)
 		require.NoError(t, err)
@@ -773,9 +1568,13 @@ func runStoreSuite(t *testing.T, newStore factory) {
 		}
 		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "h1"), iface("existing")))
 
-		assert.ErrorIs(t, s.Import(ctx, snapshot, false), store.ErrRegistryNotEmpty)
+		_, err = s.Import(ctx, snapshot, false)
+		assert.ErrorIs(t, err, store.ErrRegistryNotEmpty)
 
-		require.NoError(t, s.Import(ctx, snapshot, true))
+		sum, err := s.Import(ctx, snapshot, true)
+		require.NoError(t, err)
+		assert.Equal(t, 1, sum.Added, "the missing contract is added")
+		assert.Equal(t, 1, sum.Skipped, "the contract already present is skipped")
 		got, err := s.GetSpec(ctx, "testnet", idA, "h1")
 		require.NoError(t, err)
 		assert.Equal(t, "existing", got.Interface.Functions[0].Name,
@@ -788,7 +1587,7 @@ func runStoreSuite(t *testing.T, newStore factory) {
 
 	t.Run("import rejects an unsupported snapshot version", func(t *testing.T) {
 		s := newStore(t)
-		err := s.Import(context.Background(), &store.Snapshot{Version: store.SnapshotVersion + 1}, false)
+		_, err := s.Import(context.Background(), &store.Snapshot{Version: store.SnapshotVersion + 1}, false)
 		assert.ErrorContains(t, err, "unsupported snapshot version")
 	})
 
@@ -845,6 +1644,62 @@ func runStoreSuite(t *testing.T, newStore factory) {
 		require.NotNil(t, stats.Latest)
 		assert.Equal(t, idB, stats.Latest.ContractID,
 			"the most recently registered contract, not the most recently refreshed")
+	})
+
+	t.Run("stats aggregate current symbols and recent registrations", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+
+		// The superseded interface names a function the current one does
+		// not, so counting it would be a stale-symbol bug.
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "h0"), iface("legacy")))
+		time.Sleep(5 * time.Millisecond)
+
+		require.NoError(t, s.Save(ctx, contract(idA, "testnet", "h1"), &model.Interface{
+			ABIVersion: model.ABIVersion,
+			Functions: []model.Function{
+				{Name: "vote"},
+				{Name: "get_proposal"},
+			},
+			Types: model.Types{
+				Structs: []model.Struct{{Name: "Proposal"}},
+				Enums:   []model.Enum{{Name: "Status"}},
+				ErrorEnums: []model.ErrorEnum{
+					{Name: "Error"},
+				},
+			},
+		}))
+		time.Sleep(5 * time.Millisecond)
+
+		require.NoError(t, s.Save(ctx, contract(idB, "public", "h2"), &model.Interface{
+			ABIVersion: model.ABIVersion,
+			Functions:  []model.Function{{Name: "vote"}},
+			Types: model.Types{
+				Structs: []model.Struct{{Name: "Proposal"}},
+				Unions:  []model.Union{{Name: "Choice"}},
+			},
+		}))
+
+		stats, err := s.StatsDetail(ctx)
+		require.NoError(t, err)
+
+		assert.Equal(t, []store.StatsSymbol{
+			{Name: "vote", Count: 2},
+			{Name: "get_proposal", Count: 1},
+		}, stats.TopFunctions, "symbols come from current interfaces only")
+		assert.Equal(t, []store.StatsSymbol{
+			{Name: "Proposal", Count: 2},
+			{Name: "Choice", Count: 1},
+			{Name: "Error", Count: 1},
+			{Name: "Status", Count: 1},
+		}, stats.TopTypes)
+
+		require.Len(t, stats.RecentContracts, 2)
+		assert.Equal(t, idB, stats.RecentContracts[0].ContractID)
+		assert.Equal(t, idA, stats.RecentContracts[1].ContractID,
+			"recent registrations use first_seen, not last_refreshed")
+		require.NotNil(t, stats.Latest)
+		assert.Equal(t, stats.RecentContracts[0].ContractID, stats.Latest.ContractID)
 	})
 
 	t.Run("upgrade feed excludes registrations and pages newest first", func(t *testing.T) {
@@ -923,6 +1778,9 @@ func TestListFilterNormalize(t *testing.T) {
 		{"negative offset", store.ListFilter{Offset: -3}, store.DefaultLimit, 0, ""},
 		{"query is trimmed", store.ListFilter{Query: "  abc \n"}, store.DefaultLimit, 0, "abc"},
 		{"valid values pass through", store.ListFilter{Limit: 10, Offset: 20}, 10, 20, ""},
+		{"limit at exactly MaxLimit is not clamped", store.ListFilter{Limit: store.MaxLimit}, store.MaxLimit, 0, ""},
+		{"all-whitespace query becomes empty", store.ListFilter{Query: "   \t\n"}, store.DefaultLimit, 0, ""},
+		{"NUL byte in query is replaced with replacement character", store.ListFilter{Query: "abc\x00def"}, store.DefaultLimit, 0, "abc�def"},
 	}
 
 	for _, tt := range tests {
@@ -936,4 +1794,11 @@ func TestListFilterNormalize(t *testing.T) {
 			assert.Equal(t, tt.wantQuery, f.Query)
 		})
 	}
+}
+
+func mustContract(t *testing.T, s store.Store, id string) *store.Contract {
+	t.Helper()
+	got, err := s.GetContract(context.Background(), "testnet", id)
+	require.NoError(t, err)
+	return got
 }

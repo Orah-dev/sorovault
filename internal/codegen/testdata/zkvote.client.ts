@@ -49,6 +49,27 @@ export const Errors: Record<number, { message: string }> = {
   7: { message: "WrongPubSignalsLen" },
 };
 
+/** Prefix topics of the Voted event, to filter on. */
+export const VotedEventPrefix = ["voted"] as const;
+
+/** Parameters of the Voted event published as topics, after the prefix topics, in this order. */
+export interface VotedEventTopics {
+  voter: string;
+}
+
+/** Data payload of the Voted event: a map keyed by parameter name. */
+export interface VotedEventData {
+  proposal_index: sdk.u32;
+}
+
+/**
+ * The Voted event, as the SDK decodes it.
+ */
+export interface VotedEvent {
+  topics: VotedEventTopics;
+  data: VotedEventData;
+}
+
 /** Typed methods of the contract. Each one simulates on call; sign and send the result to submit. */
 export interface Client {
   /**
@@ -100,4 +121,22 @@ export function connect(
   options: Omit<sdk.ClientOptions, "contractId"> & { contractId?: string },
 ): Promise<sdk.Client & Client> {
   return sdk.Client.from<Client>({ ...options, contractId: options.contractId ?? contractId });
+}
+
+/**
+ * assertSameWasm warns when the deployed contract no longer runs the
+ * interface this client was generated for: an upgrade may have removed
+ * or changed the functions above, and the old method names would fail
+ * deep inside a call. Pass the contract's live wasm_hash — SoroVault's
+ * GET /api/contracts/{id} returns it — and the function returns whether
+ * the client still matches. Calling it is entirely optional: nothing
+ * happens without it, so offline use keeps working.
+ */
+export function assertSameWasm(liveHash: string): boolean {
+  if (liveHash === wasmHash) return true;
+  console.warn(
+    "[sorovault] contract " + contractId + " changed: this client was generated" +
+      " for WASM " + wasmHash + " but the live hash is " + liveHash + ". Regenerate the client.",
+  );
+  return false;
 }

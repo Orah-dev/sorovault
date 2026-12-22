@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/soroworks/sorovault/internal/api"
+	"github.com/soroworks/sorovault/internal/model"
 	"github.com/soroworks/sorovault/internal/registry"
 	"github.com/soroworks/sorovault/internal/spec"
 	"github.com/soroworks/sorovault/internal/stellar/stellartest"
@@ -51,12 +52,45 @@ func newHarnessWith(t *testing.T, opts registry.Options) *harness {
 	return newHarnessWithOptions(t, stellartest.New(), store.NewMemory(), opts)
 }
 
+// newHarnessWithStore is newHarness with a store of the caller's choosing,
+// so a test can watch what the API does with one.
 func newHarnessWithStore(t *testing.T, fake *stellartest.Fake, db store.Store) *harness {
 	t.Helper()
 
 	return newHarnessWithOptions(t, fake, db, registry.Options{})
 }
 
+// newReadOnlyHarness is newHarness with serve's read-only mode on, set
+// before the routes mount, the way READ_ONLY configures it.
+func newReadOnlyHarness(t *testing.T) *harness {
+	t.Helper()
+
+	return newHarnessWithConfigure(t, func(s *api.Server) { s.SetReadOnly(true) })
+}
+
+// newHarnessWithConfigure builds the default harness with a tweak applied
+// to the API server before its routes mount.
+func newHarnessWithConfigure(t *testing.T, configure func(*api.Server)) *harness {
+	t.Helper()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	fake := stellartest.New()
+	opts := registry.Options{Logger: log}
+	reg := registry.New(fake, spec.XDRDecoder{}, store.NewMemory(), opts)
+
+	server := api.NewServer(reg, log)
+	configure(server)
+	r := chi.NewRouter()
+	r.Mount("/api", server.Routes())
+
+	srv := httptest.NewServer(r)
+	t.Cleanup(srv.Close)
+
+	return &harness{server: srv, fake: fake, store: reg.Store(), api: server}
+}
+
+// newHarnessWithOptions builds a harness over the given network, store and
+// registry options.
 func newHarnessWithOptions(t *testing.T, fake *stellartest.Fake, db store.Store, opts registry.Options) *harness {
 	t.Helper()
 
@@ -104,6 +138,12 @@ type response struct {
 }
 
 func (h *harness) do(t *testing.T, method, path, body string) (*response, []byte) {
+	return h.doWith(t, method, path, body, "", "")
+}
+
+// doWith issues a request carrying one extra header, which is how a client
+// asks whether what it already cached is still current.
+func (h *harness) doWith(t *testing.T, method, path, body, header, value string) (*response, []byte) {
 	t.Helper()
 
 	var reader io.Reader
@@ -116,6 +156,35 @@ func (h *harness) do(t *testing.T, method, path, body string) (*response, []byte
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if header != "" {
+		req.Header.Set(header, value)
+	}
+
+	resp, err := h.server.Client().Do(req)
+	require.NoError(t, err)
+
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	return &response{StatusCode: resp.StatusCode, Header: resp.Header}, raw
+}
+
+// doWithHeader is do with one extra request header, for tests that need
+// credentials beyond JSON bodies.
+func (h *harness) doWithHeader(t *testing.T, method, path, body, key, value string) (*response, []byte) {
+	t.Helper()
+
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+
+	req, err := http.NewRequestWithContext(context.Background(), method, h.server.URL+path, reader)
+	require.NoError(t, err)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set(key, value)
 
 	resp, err := h.server.Client().Do(req)
 	require.NoError(t, err)
@@ -323,6 +392,209 @@ func TestUpdateContractSource(t *testing.T) {
 
 	resp, raw = h.do(t, http.MethodPut, "/api/contracts/"+idB+"/source", body)
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode, string(raw))
+}
+
+func TestContractDeprecation(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.fake.Deploy(idA, moduleWith(t, "balance"))
+	h.fake.Deploy(idB, moduleWith(t, "balance"))
+	resp, _ := h.do(t, http.MethodPost, "/api/contracts", `{"contract_id":"`+idA+`"}`)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	resp, _ = h.do(t, http.MethodPost, "/api/contracts", `{"contract_id":"`+idB+`"}`)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+
+	// Mark A deprecated with B as the successor.
+	body := `{"successor":"` + idB + `","note":"Move voting to the replacement."}`
+	resp, raw := h.do(t, http.MethodPut, "/api/contracts/"+idA+"/deprecation", body)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	got := h.decode(t, raw)
+	assert.NotEmpty(t, got["deprecated_since"])
+	assert.Equal(t, idB, got["successor"])
+	assert.Equal(t, "Move voting to the replacement.", got["deprecation_note"])
+
+	// The listing carries the mark too.
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.Contains(t, string(raw), "deprecated_since")
+
+	// The generated client warns its importer.
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/client.ts", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.Contains(t, string(raw), "// @deprecated since")
+	assert.Contains(t, string(raw), "Use contract "+idB+" instead.")
+
+	// Clearing restores the contract to active use.
+	resp, raw = h.do(t, http.MethodDelete, "/api/contracts/"+idA+"/deprecation", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	got = h.decode(t, raw)
+	assert.Empty(t, got["deprecated_since"])
+	assert.Empty(t, got["successor"])
+	assert.Empty(t, got["deprecation_note"])
+
+	// The generated client no longer warns.
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/client.ts", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.NotContains(t, string(raw), "@deprecated")
+}
+
+// TestReadOnlyMode pins what READ_ONLY changes: reads keep answering, the
+// stateless POST /api/decode stays available, and every route that writes
+// answers 405 with an explanation instead of a 404 that would read as an
+// unknown resource.
+func TestReadOnlyMode(t *testing.T) {
+	t.Parallel()
+
+	h := newReadOnlyHarness(t)
+
+	// Reads are untouched.
+	resp, raw := h.do(t, http.MethodGet, "/api/contracts", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+
+	resp, raw = h.do(t, http.MethodGet, "/api/stats", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.True(t, h.decode(t, raw)["read_only"].(bool))
+
+	// The decode form is stateless: it stores nothing, so read-only keeps
+	// it.
+	module := moduleWith(t, "proposed")
+	resp, raw = h.do(t, http.MethodPost, "/api/decode", string(module))
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+
+	// Every route that writes is refused where it mounts.
+	hash := strings.Repeat("ab", 32) // syntactically valid, never dereferenced
+	writes := []struct{ method, path string }{
+		{"POST", "/api/contracts"},
+		{"POST", "/api/contracts:batch"},
+		{"POST", "/api/wasm/" + hash},
+		{"PUT", "/api/contracts/" + idA + "/source"},
+		{"PUT", "/api/contracts/" + idA + "/deprecation"},
+		{"DELETE", "/api/contracts/" + idA + "/deprecation"},
+		{"POST", "/api/contracts/" + idA + "/refresh"},
+		{"POST", "/api/subscriptions"},
+		{"DELETE", "/api/subscriptions/somesecret"},
+	}
+	for _, tt := range writes {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			t.Parallel()
+
+			resp, raw := h.do(t, tt.method, tt.path, "{}")
+			assert.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode, string(raw))
+			assert.Contains(t, h.decode(t, raw)["error"], "read-only")
+		})
+	}
+}
+
+// TestWriteAuth pins what API_TOKENS changes: reads stay public, writes
+// need a bearer credential, a wrong secret only ever earns "unauthorized"
+// and never echoes the presented value, and every token in the configured
+// set works — which is what makes rotation a configuration change.
+func TestWriteAuth(t *testing.T) {
+	t.Parallel()
+
+	tokens := []string{
+		"0123456789abcdef-dashboards",
+		"0987654321fedcba-ci-runner",
+	}
+	h := newHarnessWithConfigure(t, func(s *api.Server) { s.SetAPITokens(tokens) })
+
+	// Reads are public, including the stateless decode form.
+	resp, raw := h.do(t, http.MethodGet, "/api/contracts", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	resp, raw = h.do(t, http.MethodPost, "/api/decode", string(moduleWith(t, "proposed")))
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+
+	// No credential: teach the client the header shape.
+	resp, raw = h.do(t, http.MethodPost, "/api/contracts", `{"contract_id":"nope"}`)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, string(raw))
+	assert.Contains(t, h.decode(t, raw)["error"], "Bearer")
+
+	// A well-formed credential with the wrong secret is an access attempt
+	// (401), while a header without a Bearer prefix is a client mistake
+	// worth teaching (400). Neither carries the presented secret back.
+	wrong := []struct {
+		name, value string
+		wantStatus  int
+	}{
+		{"wrong token", "Bearer not-the-configured-secret-ooo", http.StatusUnauthorized},
+		{"lower-case prefix is not Bearer", "bearer " + tokens[0], http.StatusBadRequest},
+	}
+	for _, tt := range wrong {
+		resp, raw = h.doWithHeader(t, http.MethodPost, "/api/contracts",
+			`{"contract_id":"nope"}`, "Authorization", tt.value)
+		require.Equal(t, tt.wantStatus, resp.StatusCode, tt.name)
+		if tt.wantStatus == http.StatusUnauthorized {
+			assert.Equal(t, `Bearer realm="sorovault"`, resp.Header.Get("WWW-Authenticate"), tt.name)
+		}
+		assert.NotContains(t, string(raw), tt.value,
+			"the response never carries the presented secret back")
+	}
+
+	// Every configured token opens the writes — that is the rotation.
+	h.fake.Deploy(idA, moduleWith(t, "balance"))
+	resp, raw = h.doWithHeader(t, http.MethodPost, "/api/contracts",
+		`{"contract_id":"`+idA+`"}`, "Authorization", "Bearer "+tokens[0])
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(raw))
+
+	resp, raw = h.doWithHeader(t, http.MethodPut, "/api/contracts/"+idA+"/source",
+		`{"source_url":"https://github.com/example/repo"}`, "Authorization", "Bearer "+tokens[1])
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+}
+
+// TestWriteAuthReadOnlyWins pins the composition: a server both read-only
+// and token-gated answers writes with 405, not 401, since no credential
+// can make a refused route run. Reads stay public either way.
+func TestWriteAuthReadOnlyWins(t *testing.T) {
+	t.Parallel()
+
+	h := newHarnessWithConfigure(t, func(s *api.Server) {
+		s.SetReadOnly(true)
+		s.SetAPITokens([]string{"0123456789abcdef-dashboards"})
+	})
+
+	resp, raw := h.do(t, http.MethodPost, "/api/contracts", "{}")
+	assert.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode, string(raw))
+	assert.Contains(t, h.decode(t, raw)["error"], "read-only")
+}
+
+func TestContractDeprecationRequests(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.fake.Deploy(idA, moduleWith(t, "balance"))
+	resp, _ := h.do(t, http.MethodPost, "/api/contracts", `{"contract_id":"`+idA+`"}`)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+
+	bad := []struct {
+		name string
+		body string
+		path string
+		want int
+	}{
+		{"successor is the contract itself", `{"successor":"` + idA + `"}`, idA, http.StatusBadRequest},
+		{"successor is not registered", `{"successor":"` + idB + `"}`, idA, http.StatusBadRequest},
+		{"unknown contract", `{}`, idB, http.StatusNotFound},
+		{"bad json", `{`, idA, http.StatusBadRequest},
+		{"unknown field", `{"why":"because"}`, idA, http.StatusBadRequest},
+	}
+	for _, tt := range bad {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			resp, raw := h.do(t, http.MethodPut, "/api/contracts/"+tt.path+"/deprecation", tt.body)
+			assert.Equal(t, tt.want, resp.StatusCode, string(raw))
+			assert.NotEmpty(t, h.decode(t, raw)["error"])
+		})
+	}
+
+	// A bare object retires the contract without a destination.
+	resp, raw := h.do(t, http.MethodPut, "/api/contracts/"+idA+"/deprecation", `{}`)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	got := h.decode(t, raw)
+	assert.NotEmpty(t, got["deprecated_since"])
+	assert.Empty(t, got["successor"])
+	assert.Empty(t, got["deprecation_note"])
 }
 
 // TestRegisterExistingContractReturns200 distinguishes creating a record
@@ -932,6 +1204,72 @@ func TestRealFixtureServesUsableABI(t *testing.T) {
 	assert.Contains(t, h.decode(t, raw)["signature"], "pub_signals: Vec<BytesN<32>>")
 }
 
+// TestDownloadContractABI proves the interface can be saved as a file rather
+// than displayed, under a name that says which contract and version it is.
+func TestDownloadContractABI(t *testing.T) {
+	t.Parallel()
+
+	old := moduleWith(t, "v1")
+	h := newHarness(t)
+	h.fake.Deploy(idA, old)
+	resp, raw := h.do(t, http.MethodPost, "/api/contracts", `{"contract_id":"`+idA+`"}`)
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(raw))
+
+	t.Run("without the parameter the interface is displayed", func(t *testing.T) {
+		resp, _ := h.do(t, http.MethodGet, "/api/contracts/"+idA, "")
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Empty(t, resp.Header.Get("Content-Disposition"))
+	})
+
+	t.Run("the current interface is offered as a download", func(t *testing.T) {
+		resp, raw := h.do(t, http.MethodGet, "/api/contracts/"+idA+"?download=1", "")
+		require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+		assert.Contains(t, resp.Header.Get("Content-Type"), "application/json")
+
+		hash := h.decode(t, raw)["wasm_hash"].(string)
+		// The name is spelled out rather than built from the helper the
+		// handler uses: the .abi.json suffix is part of what the file is
+		// promised to be, and a test that reuses the implementation cannot
+		// notice it changing.
+		assert.Equal(t, idA+"."+hash[:12]+".abi.json",
+			attachmentName(t, resp.Header.Get("Content-Disposition")),
+			"the file must be named after the contract and the version it was decoded from")
+	})
+
+	t.Run("a superseded version is saved under its own hash", func(t *testing.T) {
+		h.fake.Upgrade(idA, moduleWith(t, "v2"))
+		resp, _ := h.do(t, http.MethodPost, "/api/contracts/"+idA+"/refresh", "")
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		oldHash := stellartest.HashOf(old)
+		resp, _ = h.do(t, http.MethodGet, "/api/contracts/"+idA+"?wasm_hash="+oldHash+"&download=1", "")
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, idA+"."+oldHash[:12]+".abi.json",
+			attachmentName(t, resp.Header.Get("Content-Disposition")),
+			"two versions of one contract must not be saved under the same name")
+	})
+
+	t.Run("a contract that is not there is not offered as a file", func(t *testing.T) {
+		resp, _ := h.do(t, http.MethodGet, "/api/contracts/"+idB+"?download=1", "")
+		require.Equal(t, http.StatusNotFound, resp.StatusCode)
+		assert.Empty(t, resp.Header.Get("Content-Disposition"),
+			"a failed request must not name a file to save")
+	})
+}
+
+// attachmentName pulls the file name out of a Content-Disposition header.
+func attachmentName(t *testing.T, header string) string {
+	t.Helper()
+
+	const prefix = `attachment; filename="`
+	require.True(t, strings.HasPrefix(header, prefix),
+		"the response must offer the document as a file, got %q", header)
+
+	name := strings.TrimSuffix(strings.TrimPrefix(header, prefix), `"`)
+	require.NotEmpty(t, name, "a download must be given a name")
+	return name
+}
+
 func TestTypeScriptClient(t *testing.T) {
 	t.Parallel()
 
@@ -952,11 +1290,108 @@ func TestTypeScriptClient(t *testing.T) {
 	assert.Contains(t, body, `export const contractId = "`+idA+`";`)
 	assert.Contains(t, body, `export const wasmHash = "`+stellartest.HashOf(module)+`";`)
 	assert.Contains(t, body, "has_voted(args: { nullifier: Buffer }")
+	assert.Contains(t, body, "export function assertSameWasm(liveHash: string): boolean {")
+	assert.Contains(t, body, "if (liveHash === wasmHash) return true;")
+
+	// An upgrade moves what the default client is generated from; the
+	// ?wasm_hash= client stays pinned to the superseded version, byte for
+	// byte, so a committed client can be regenerated to compare against.
+	old := stellartest.HashOf(module)
+	upgrade := moduleWith(t, "score")
+	h.fake.Deploy(idA, upgrade)
+	resp, raw = h.do(t, http.MethodPost, "/api/contracts", `{"contract_id":"`+idA+`"}`)
+	// The upgrade is a change to a known contract, not a new one.
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/client.ts?wasm_hash="+old, "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.Contains(t, string(raw), `export const wasmHash = "`+old+`";`)
+	assert.Contains(t, string(raw), "has_voted(args: { nullifier: Buffer }")
+	assert.NotContains(t, string(raw), "score(args")
+
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/client.ts", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.Contains(t, string(raw), `export const wasmHash = "`+stellartest.HashOf(upgrade)+`";`)
+	assert.Contains(t, string(raw), "score(args: { who: string }")
+	assert.NotContains(t, string(raw), "has_voted")
 
 	resp, _ = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/client.ts?download=1", "")
 	assert.Equal(t, `attachment; filename="`+idA+`.client.ts"`, resp.Header.Get("Content-Disposition"))
 
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/client.ts?zod=1", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	zod := string(raw)
+	assert.Contains(t, zod, `import { z } from "zod";`)
+	assert.Contains(t, zod, "export const scoreArgsSchema = z.object({", "the schemas track the live interface")
+	assert.NotContains(t, zod, "ProposalSchema", "schemas follow what the interface holds now")
+	assert.NotContains(t, body, `import { z } from "zod";`, "the plain flavour stays zod-free")
+
 	resp, _ = h.do(t, http.MethodGet, "/api/contracts/"+idB+"/client.ts", "")
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+}
+
+// TestGoClient checks the generated Go client: the source, the package
+// name it is generated under, and the download variant.
+func TestGoClient(t *testing.T) {
+	t.Parallel()
+
+	module, err := os.ReadFile("../spec/testdata/zkvote.wasm")
+	require.NoError(t, err)
+
+	h := newHarness(t)
+	h.fake.Deploy(idA, module)
+	resp, raw := h.do(t, http.MethodPost, "/api/contracts", `{"contract_id":"`+idA+`"}`)
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(raw))
+
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/client.go?pkg=zkvote", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.Contains(t, resp.Header.Get("Content-Type"), "text/plain")
+	assert.Empty(t, resp.Header.Get("Content-Disposition"))
+
+	body := string(raw)
+	assert.Contains(t, body, "package zkvote")
+	assert.Contains(t, body, "const ContractID = \""+idA+"\"")
+	assert.Contains(t, body, "func (client *Client) ")
+
+	// Without ?pkg= the package name falls back to contract.
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/client.go", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.Contains(t, string(raw), "package contract\n")
+
+	resp, _ = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/client.go?download=1", "")
+	assert.Equal(t, `attachment; filename="`+idA+`.client.go"`, resp.Header.Get("Content-Disposition"))
+
+	resp, _ = h.do(t, http.MethodGet, "/api/contracts/"+idB+"/client.go", "")
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+}
+
+// TestPythonClient checks the generated Python client: the source, the
+// download variant, and that the package clause reads as Python.
+func TestPythonClient(t *testing.T) {
+	t.Parallel()
+
+	module, err := os.ReadFile("../spec/testdata/zkvote.wasm")
+	require.NoError(t, err)
+
+	h := newHarness(t)
+	h.fake.Deploy(idA, module)
+	resp, raw := h.do(t, http.MethodPost, "/api/contracts", `{"contract_id":"`+idA+`"}`)
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(raw))
+
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/client.py", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.Contains(t, resp.Header.Get("Content-Type"), "text/plain")
+	assert.Empty(t, resp.Header.Get("Content-Disposition"))
+
+	body := string(raw)
+	assert.Contains(t, body, `CONTRACT_ID = "`+idA+`"`)
+	assert.Contains(t, body, "class Client:")
+	assert.Contains(t, body, "def vote(self, voter: str")
+
+	resp, _ = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/client.py?download=1", "")
+	assert.Equal(t, `attachment; filename="`+idA+`.client.py"`, resp.Header.Get("Content-Disposition"))
+
+	resp, _ = h.do(t, http.MethodGet, "/api/contracts/"+idB+"/client.py", "")
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 }
 
@@ -1008,4 +1443,432 @@ type databaseDownError struct{}
 
 func (*databaseDownError) Error() string {
 	return "dial tcp: connection string postgres://user:hunter2@db/registry refused"
+}
+
+// registerZKVote deploys and registers the real testnet fixture the codegen
+// and ABI tests use, so the caching tests exercise a contract with a
+// non-trivial interface.
+func registerZKVote(t *testing.T, h *harness) []byte {
+	t.Helper()
+
+	module, err := os.ReadFile("../spec/testdata/zkvote.wasm")
+	require.NoError(t, err)
+
+	h.fake.Deploy(idA, module)
+	resp, raw := h.do(t, http.MethodPost, "/api/contracts", `{"contract_id":"`+idA+`"}`)
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(raw))
+	return module
+}
+
+// immutableCache is the Cache-Control a response pinned by ?wasm_hash= must
+// carry: a year, and never revalidated while it lasts.
+const immutableCache = "public, max-age=31536000, immutable"
+
+// TestVersionedResponsesAreImmutable covers the half of #12 that can never
+// change: an interface selected by ?wasm_hash= names a version, and a
+// version is fixed by the SHA-256 of its module, so a client may hold the
+// answer for a year without asking again.
+func TestVersionedResponsesAreImmutable(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	module := registerZKVote(t, h)
+	hash := stellartest.HashOf(module)
+	pinned := "/api/contracts/" + idA + "?wasm_hash=" + hash
+
+	resp, raw := h.do(t, http.MethodGet, pinned, "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	etag := resp.Header.Get("ETag")
+	require.NotEmpty(t, etag, "a cacheable response must carry an ETag")
+	assert.Equal(t, immutableCache, resp.Header.Get("Cache-Control"))
+
+	t.Run("a matching If-None-Match is a 304 with no body", func(t *testing.T) {
+		resp, raw := h.doWith(t, http.MethodGet, pinned, "", "If-None-Match", etag)
+		assert.Equal(t, http.StatusNotModified, resp.StatusCode)
+		assert.Empty(t, raw, "304 must not resend the interface")
+		assert.Equal(t, etag, resp.Header.Get("ETag"), "304 restates the tag it honoured")
+		assert.Equal(t, immutableCache, resp.Header.Get("Cache-Control"))
+	})
+
+	t.Run("If-None-Match compares weakly and accepts a list", func(t *testing.T) {
+		resp, raw := h.doWith(t, http.MethodGet, pinned, "", "If-None-Match", `W/`+etag+`, "other"`)
+		assert.Equal(t, http.StatusNotModified, resp.StatusCode, string(raw))
+
+		resp, raw = h.doWith(t, http.MethodGet, pinned, "", "If-None-Match", "*")
+		assert.Equal(t, http.StatusNotModified, resp.StatusCode, string(raw))
+	})
+
+	t.Run("a stale tag gets the full response", func(t *testing.T) {
+		resp, raw := h.doWith(t, http.MethodGet, pinned, "", "If-None-Match", `"gone"`)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.NotEmpty(t, raw)
+	})
+
+	t.Run("the three versioned handlers all carry the headers", func(t *testing.T) {
+		for _, path := range []string{
+			"/api/contracts/" + idA + "?wasm_hash=" + hash,
+			"/api/contracts/" + idA + "/functions/vote?wasm_hash=" + hash,
+			"/api/contracts/" + idA + "/client.ts?wasm_hash=" + hash,
+		} {
+			resp, raw := h.do(t, http.MethodGet, path, "")
+			require.Equal(t, http.StatusOK, resp.StatusCode, "%s: %s", path, raw)
+			assert.NotEmpty(t, resp.Header.Get("ETag"), path)
+			assert.Equal(t, immutableCache, resp.Header.Get("Cache-Control"), path)
+		}
+	})
+}
+
+// TestCurrentResponsesRevalidate covers the other half of #12: without
+// ?wasm_hash= the answer describes "current", which moves when the contract
+// is upgraded, so it is revalidated rather than reused from a cache — and
+// the ETag moves with it.
+func TestCurrentResponsesRevalidate(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	registerZKVote(t, h)
+
+	resp, raw := h.do(t, http.MethodGet, "/api/contracts/"+idA, "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	before := resp.Header.Get("ETag")
+	require.NotEmpty(t, before)
+	assert.Equal(t, "no-cache", resp.Header.Get("Cache-Control"),
+		"current may move, so a cache must revalidate before reusing it")
+
+	resp, raw = h.doWith(t, http.MethodGet, "/api/contracts/"+idA, "", "If-None-Match", before)
+	assert.Equal(t, http.StatusNotModified, resp.StatusCode)
+	assert.Empty(t, raw)
+
+	// An upgrade is exactly the change "current" has to be revalidated for:
+	// the body now describes the new version, so the tag must move with it.
+	h.fake.Upgrade(idA, moduleWith(t, "v2"))
+	resp, raw = h.do(t, http.MethodPost, "/api/contracts/"+idA+"/refresh", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts/"+idA, "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	after := resp.Header.Get("ETag")
+	require.NotEmpty(t, after)
+	assert.NotEqual(t, before, after, "the ETag must change when the body does")
+
+	// The tag the client still holds no longer matches, so it is served the
+	// new body rather than a 304 for a body that is gone.
+	resp, raw = h.doWith(t, http.MethodGet, "/api/contracts/"+idA, "", "If-None-Match", before)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.NotEmpty(t, raw)
+
+	for _, path := range []string{
+		"/api/contracts/" + idA + "/functions/v2",
+		"/api/contracts/" + idA + "/client.ts",
+	} {
+		resp, raw := h.do(t, http.MethodGet, path, "")
+		require.Equal(t, http.StatusOK, resp.StatusCode, "%s: %s", path, raw)
+		assert.NotEmpty(t, resp.Header.Get("ETag"), path)
+		assert.Equal(t, "no-cache", resp.Header.Get("Cache-Control"), path)
+	}
+}
+
+// TestUncacheableResponsesStayUncached pins what the caching wrapper must
+// not touch: listings change with every registration, and errors describe a
+// moment that may already be past, so neither is worth an ETag.
+func TestUncacheableResponsesStayUncached(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	registerZKVote(t, h)
+
+	for _, path := range []string{
+		"/api/contracts",
+		"/api/contracts/" + idB, // 404: nothing to remember
+	} {
+		resp, raw := h.do(t, http.MethodGet, path, "")
+		if path == "/api/contracts" {
+			require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+		} else {
+			require.Equal(t, http.StatusNotFound, resp.StatusCode, string(raw))
+		}
+		assert.Empty(t, resp.Header.Get("ETag"), path)
+		assert.Empty(t, resp.Header.Get("Cache-Control"), path)
+	}
+}
+
+func TestRegisterStellarAssetContract(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.fake.DeploySAC(idA)
+
+	resp, raw := h.do(t, http.MethodPost, "/api/contracts", `{"contract_id":"`+idA+`"}`)
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(raw))
+	registered := h.decode(t, raw)
+	iface := registered["interface"].(map[string]any)
+	assert.Equal(t, true, iface["builtin"])
+	assert.Equal(t, "https://developers.stellar.org/docs/tokens/stellar-asset-contract", iface["source"])
+	assert.Len(t, iface["functions"].([]any), 17)
+
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts/"+idA, "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	got := h.decode(t, raw)
+	assert.Equal(t, true, got["builtin"])
+	assert.Equal(t, "builtin:stellar-asset-contract:v1", got["interface_id"])
+	assert.NotContains(t, got, "wasm_hash")
+
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/functions", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	got = h.decode(t, raw)
+	assert.Equal(t, true, got["builtin"])
+	assert.Equal(t, "builtin:stellar-asset-contract:v1", got["interface_id"])
+	assert.NotContains(t, got, "wasm_hash")
+
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/versions", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	got = h.decode(t, raw)
+	versions := got["versions"].([]any)
+	require.Len(t, versions, 1)
+	version := versions[0].(map[string]any)
+	assert.Equal(t, true, version["builtin"])
+	assert.Equal(t, "builtin:stellar-asset-contract:v1", version["interface_id"])
+	assert.NotContains(t, version, "wasm_hash")
+
+	resp, raw = h.do(t, http.MethodGet, "/api/contracts/"+idA+"/client.ts", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.Contains(t, string(raw), `export const interfaceId = "builtin:stellar-asset-contract:v1";`)
+	assert.NotContains(t, string(raw), "export const wasmHash")
+}
+
+func TestListContractsFiltersByImplementedStandard(t *testing.T) {
+	h := newHarness(t)
+	defer h.server.Close()
+
+	functions := make([]model.Function, 0, len(spec.SEP41.Functions))
+	for _, required := range spec.SEP41.Functions {
+		inputs := make([]model.Param, 0, len(required.Inputs))
+		for i, typ := range required.Inputs {
+			inputs = append(inputs, model.Param{Name: string(rune('a' + i)), Type: typ})
+		}
+		functions = append(functions, model.Function{
+			Name: required.Name, Inputs: inputs, Outputs: append([]model.Type(nil), required.Outputs...),
+		})
+	}
+	tokenInterface := &model.Interface{ABIVersion: model.ABIVersion, Functions: functions}
+	plainInterface := &model.Interface{ABIVersion: model.ABIVersion, Functions: []model.Function{
+		{Name: "transfer", Inputs: []model.Param{{Name: "amount", Type: model.Scalar(model.KindU32)}}},
+	}}
+
+	ctx := context.Background()
+	require.NoError(t, h.store.Save(ctx, store.Contract{ContractID: idA, Network: "testnet", CurrentWasmHash: "token-hash"}, tokenInterface))
+	require.NoError(t, h.store.Save(ctx, store.Contract{ContractID: idB, Network: "testnet", CurrentWasmHash: "plain-hash"}, plainInterface))
+
+	resp, raw := h.do(t, http.MethodGet, "/api/contracts?network=testnet&implements=sep41", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+
+	var body struct {
+		Contracts []store.Contract `json:"contracts"`
+		Total     int              `json:"total"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &body))
+	require.Equal(t, 1, body.Total)
+	require.Len(t, body.Contracts, 1)
+	assert.Equal(t, idA, body.Contracts[0].ContractID)
+	assert.Equal(t, []string{"sep41"}, body.Contracts[0].Implements)
+}
+
+// TestNewServerEdgeCases covers the documented edge cases of NewServer:
+// a nil logger must be replaced with slog.Default() without panicking, and
+// the resulting server must be fully functional (Routes returns a handler,
+// the setter methods are callable without panicking).
+func TestNewServerEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reg := registry.New(stellartest.New(), spec.XDRDecoder{}, store.NewMemory(), registry.Options{Logger: log})
+
+	tests := []struct {
+		name string
+		reg  *registry.Registry
+		log  *slog.Logger
+	}{
+		{
+			name: "nil logger falls back to slog.Default",
+			reg:  reg,
+			log:  nil,
+		},
+		{
+			name: "explicit logger is accepted as-is",
+			reg:  reg,
+			log:  log,
+		},
+		{
+			name: "nil logger with SetReadOnly and SetAPITokens are callable",
+			reg:  reg,
+			log:  nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := api.NewServer(tt.reg, tt.log)
+			require.NotNil(t, s, "NewServer must return a non-nil server")
+			require.NotNil(t, s.Routes(), "Routes must return a non-nil handler")
+			s.SetReadOnly(false)
+			s.SetAPITokens(nil)
+		})
+	}
+}
+
+// TestSetReadOnlyEdgeCases covers the boundary behaviour of SetReadOnly:
+// toggling it off and on, and that reads are untouched while writes are
+// refused with 405 only while the gate is on.
+func TestSetReadOnlyEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	tests := []struct {
+		name                string
+		toggle              bool
+		writesRefused       bool
+		readStatus          int
+		writeStatus         int
+		writeErrorToContain string
+	}{
+		{
+			name:                "read-only off lets writes through",
+			toggle:              false,
+			writesRefused:       false,
+			readStatus:          http.StatusOK,
+			writeStatus:         http.StatusBadRequest,
+			writeErrorToContain: "contract_id is required",
+		},
+		{
+			name:                "read-only on refuses writes",
+			toggle:              true,
+			writesRefused:       true,
+			readStatus:          http.StatusOK,
+			writeStatus:         http.StatusMethodNotAllowed,
+			writeErrorToContain: "read-only",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			reg := registry.New(stellartest.New(), spec.XDRDecoder{}, store.NewMemory(), registry.Options{Logger: log})
+			s := api.NewServer(reg, log)
+			s.SetReadOnly(tt.toggle)
+			r := chi.NewRouter()
+			r.Mount("/api", s.Routes())
+			srv := httptest.NewServer(r)
+			t.Cleanup(srv.Close)
+
+			// Reads stay public either way.
+			resp, err := srv.Client().Get(srv.URL + "/api/contracts")
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			assert.Equal(t, tt.readStatus, resp.StatusCode,
+				"reads are not affected by read-only mode")
+
+			// Writes are either public (bad request because of missing
+			// contract_id) or refused with 405.
+			resp, err = srv.Client().Post(srv.URL+"/api/contracts", "application/json",
+				strings.NewReader(`{}`))
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			assert.Equal(t, tt.writeStatus, resp.StatusCode,
+				"writes must "+map[bool]string{true: "be refused", false: "stay public"}[tt.writesRefused])
+			if tt.writeErrorToContain != "" {
+				raw, _ := io.ReadAll(resp.Body)
+				assert.Contains(t, string(raw), tt.writeErrorToContain)
+			}
+		})
+	}
+}
+
+// TestSetAPITokensEdgeCases covers the boundary behaviour of SetAPITokens:
+// an empty list keeps writes public, a nil list is treated the same, a
+// single token gates writes, and an empty string token is rejected by the
+// Bearer parser.
+func TestSetAPITokensEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reg := registry.New(stellartest.New(), spec.XDRDecoder{}, store.NewMemory(), registry.Options{Logger: log})
+
+	tests := []struct {
+		name              string
+		tokens            []string
+		wantAuth          bool
+		publicWriteStatus int
+	}{
+		{
+			name:              "nil tokens keeps writes public",
+			tokens:            nil,
+			wantAuth:          false,
+			publicWriteStatus: http.StatusNotFound,
+		},
+		{
+			name:              "empty token list keeps writes public",
+			tokens:            []string{},
+			wantAuth:          false,
+			publicWriteStatus: http.StatusNotFound,
+		},
+		{
+			name:              "single token gates writes",
+			tokens:            []string{"s3cret"},
+			wantAuth:          true,
+			publicWriteStatus: http.StatusBadRequest,
+		},
+		{
+			name:              "empty token is not a bearer secret",
+			tokens:            []string{""},
+			wantAuth:          true,
+			publicWriteStatus: http.StatusBadRequest,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := api.NewServer(reg, log)
+			s.SetAPITokens(tt.tokens)
+			r := chi.NewRouter()
+			r.Mount("/api", s.Routes())
+			srv := httptest.NewServer(r)
+			t.Cleanup(srv.Close)
+
+			// Reads are public regardless of tokens.
+			resp, err := srv.Client().Get(srv.URL + "/api/contracts")
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			assert.Equal(t, http.StatusOK, resp.StatusCode,
+				"reads are never token-gated")
+
+			// A write without a credential is either public (no tokens)
+			// or unauthorized (tokens configured, but no credential).
+			resp, err = srv.Client().Post(srv.URL+"/api/contracts", "application/json",
+				strings.NewReader(`{"contract_id":"`+idA+`"}`))
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			assert.Equal(t, tt.publicWriteStatus, resp.StatusCode,
+				"a write without a credential must "+map[bool]string{true: "be unauthorized", false: "stay public"}[tt.wantAuth])
+
+			if tt.wantAuth && len(tt.tokens) > 0 && tt.tokens[0] != "" {
+				req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/api/contracts",
+					strings.NewReader(`{"contract_id":"`+idA+`"}`))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Authorization", "Bearer "+tt.tokens[0])
+				resp, err = srv.Client().Do(req)
+				require.NoError(t, err)
+				defer func() { _ = resp.Body.Close() }()
+				// Token is valid but contract is not registered; the registry
+				// returns 404 — confirming auth passed.
+				assert.NotEqual(t, tt.publicWriteStatus, resp.StatusCode,
+					"a valid bearer token changes the response")
+			}
+		})
+	}
 }

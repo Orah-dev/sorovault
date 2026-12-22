@@ -12,18 +12,37 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/soroworks/sorovault/internal/model"
+	"github.com/soroworks/sorovault/internal/spec"
 )
 
 // Postgres is the Store backed by a Postgres database.
 type Postgres struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	ownsPool bool
 }
 
 var _ Store = (*Postgres)(nil)
 
+// PoolOptions sizes the Postgres connection pool.
+//
+// A zero field leaves pgx's own default in place, so a caller that does not
+// care about the size gets the pool it would get by handing the connection
+// string to pgx unchanged.
+type PoolOptions struct {
+	// MaxConns is the maximum number of connections the pool holds open.
+	MaxConns int32
+	// MinConns is the number of connections the pool keeps open between
+	// requests.
+	MinConns int32
+}
+
 // NewPostgres connects to databaseURL and verifies the connection.
-func NewPostgres(ctx context.Context, databaseURL string) (*Postgres, error) {
-	pool, err := pgxpool.New(ctx, databaseURL)
+func NewPostgres(ctx context.Context, databaseURL string, opts PoolOptions) (*Postgres, error) {
+	poolCfg, err := ResolvePoolConfig(databaseURL, opts)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, fmt.Errorf("store: connecting to postgres: %w", err)
 	}
@@ -31,7 +50,43 @@ func NewPostgres(ctx context.Context, databaseURL string) (*Postgres, error) {
 		pool.Close()
 		return nil, fmt.Errorf("store: pinging postgres: %w", err)
 	}
-	return &Postgres{pool: pool}, nil
+	return &Postgres{pool: pool, ownsPool: true}, nil
+}
+
+// ResolvePoolConfig parses databaseURL and applies opts to it, returning the
+// pool configuration a store would use.
+//
+// An explicit size wins over the pool_max_conns and pool_min_conns
+// parameters in the connection string. The size is this deployment's own
+// knob, while a connection string is often shared with other tools that
+// have no business being moved by this deployment's settings.
+//
+// It is exported so that the precedence can be checked without a database.
+func ResolvePoolConfig(databaseURL string, opts PoolOptions) (*pgxpool.Config, error) {
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("store: parsing postgres connection string: %w", err)
+	}
+	if opts.MaxConns > 0 {
+		cfg.MaxConns = opts.MaxConns
+	}
+	if opts.MinConns > 0 {
+		cfg.MinConns = opts.MinConns
+	}
+	// pgx does not check this, and a pool asked for more connections than
+	// its maximum would wait for one that can never be free.
+	if cfg.MinConns > cfg.MaxConns {
+		return nil, fmt.Errorf("store: pool minimum of %d connections exceeds its maximum of %d",
+			cfg.MinConns, cfg.MaxConns)
+	}
+	return cfg, nil
+}
+
+// PoolConfig reports the pool settings in force: the connection string's
+// parameters with any configured override applied on top.
+func (p *Postgres) PoolConfig() PoolOptions {
+	cfg := p.pool.Config()
+	return PoolOptions{MaxConns: cfg.MaxConns, MinConns: cfg.MinConns}
 }
 
 // NewPostgresFromPool wraps an existing pool. Tests use it to share a pool
@@ -57,9 +112,20 @@ func Ping(ctx context.Context, databaseURL string) error {
 	return nil
 }
 
-// Close releases the connection pool.
+// Ping reports whether the database still answers, without changing it.
+func (p *Postgres) Ping(ctx context.Context) error {
+	if err := p.pool.Ping(ctx); err != nil {
+		return fmt.Errorf("store: pinging postgres: %w", err)
+	}
+	return nil
+}
+
+// Close releases the connection pool if this store owns it.
+// A store created via NewPostgresFromPool does not own the pool and leaves it open.
 func (p *Postgres) Close() error {
-	p.pool.Close()
+	if p.ownsPool {
+		p.pool.Close()
+	}
 	return nil
 }
 
@@ -113,6 +179,11 @@ func (p *Postgres) Save(ctx context.Context, c Contract, iface *model.Interface)
 	if err != nil {
 		return fmt.Errorf("store: encoding interface: %w", err)
 	}
+	c.Implements = spec.ImplementedStandards(iface)
+	tags := autoTags(c.Implements, nil, c.Tags)
+	if tags == nil {
+		tags = []string{}
+	}
 
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
@@ -124,29 +195,32 @@ func (p *Postgres) Save(ctx context.Context, c Contract, iface *model.Interface)
 	// most recent successful fetch. Saving an interface means the contract
 	// was live, so a missing mark is cleared.
 	const upsertContract = `
-		INSERT INTO contracts (network, contract_id, current_wasm_hash, name, first_seen, last_refreshed)
-		VALUES ($1, $2, $3, $4, now(), now())
+		INSERT INTO contracts (network, contract_id, current_wasm_hash, name, implements, tags, first_seen, last_refreshed)
+		VALUES ($1, $2, $3, $4, $5, $6, now(), now())
 		ON CONFLICT (network, contract_id) DO UPDATE SET
 			current_wasm_hash = EXCLUDED.current_wasm_hash,
 			name              = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE contracts.name END,
+			implements        = EXCLUDED.implements,
+			tags              = ARRAY(SELECT DISTINCT unnest(contracts.tags || EXCLUDED.tags) ORDER BY 1),
 			last_refreshed    = now(),
 			missing_since     = NULL`
 
-	if _, err := tx.Exec(ctx, upsertContract, c.Network, c.ContractID, c.CurrentWasmHash, c.Name); err != nil {
+	if _, err := tx.Exec(ctx, upsertContract, c.Network, c.ContractID, c.CurrentWasmHash, c.Name, c.Implements, tags); err != nil {
 		return fmt.Errorf("store: saving contract %s: %w", c.ContractID, err)
 	}
 
 	// Re-registering an unchanged contract must not append a duplicate
 	// version, so a repeat hash refreshes the existing row in place.
 	const insertSpec = `
-		INSERT INTO specs (network, contract_id, wasm_hash, spec, symbols)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO specs (network, contract_id, wasm_hash, spec, symbols, docs_tsv, observed_ledger)
+		VALUES ($1, $2, $3, $4, $5, to_tsvector('simple', $6), $7)
 		ON CONFLICT (network, contract_id, wasm_hash) DO UPDATE SET
-			spec    = EXCLUDED.spec,
-			symbols = EXCLUDED.symbols`
+			spec     = EXCLUDED.spec,
+			symbols  = EXCLUDED.symbols,
+			docs_tsv = EXCLUDED.docs_tsv`
 
 	if _, err := tx.Exec(ctx, insertSpec,
-		c.Network, c.ContractID, c.CurrentWasmHash, body, joinSymbols(iface)); err != nil {
+		c.Network, c.ContractID, c.CurrentWasmHash, body, joinSymbols(iface), joinDocs(iface), c.ObservedLedger); err != nil {
 		return fmt.Errorf("store: saving spec for %s: %w", c.ContractID, err)
 	}
 
@@ -159,7 +233,8 @@ func (p *Postgres) Save(ctx context.Context, c Contract, iface *model.Interface)
 // GetContract returns one contract's current state.
 func (p *Postgres) GetContract(ctx context.Context, network, contractID string) (*Contract, error) {
 	const q = `
-		SELECT network, contract_id, current_wasm_hash, name, source_url, source_commit, first_seen, last_refreshed, missing_since
+		SELECT network, contract_id, current_wasm_hash, name, source_url, source_commit, first_seen, last_refreshed, missing_since,
+		       implements, tags, deprecated_since, successor, deprecation_note, creator, created_ledger, verified_by, verified_at, verified_wasm_hash
 		FROM contracts
 		WHERE network = $1 AND contract_id = $2`
 
@@ -167,12 +242,17 @@ func (p *Postgres) GetContract(ctx context.Context, network, contractID string) 
 	err := p.pool.QueryRow(ctx, q, network, contractID).Scan(
 		&c.Network, &c.ContractID, &c.CurrentWasmHash, &c.Name, &c.SourceURL, &c.SourceCommit,
 		&c.FirstSeen, &c.LastRefreshed, &c.MissingSince,
+		&c.Implements, &c.Tags, &c.DeprecatedSince, &c.Successor, &c.DeprecationNote,
+		&c.Creator, &c.CreatedLedger, &c.VerifiedBy, &c.VerifiedAt, &c.VerifiedWasmHash,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("%w: contract %s on %s", ErrNotFound, contractID, network)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("store: loading contract %s: %w", contractID, err)
+	}
+	if len(c.Tags) == 0 {
+		c.Tags = nil
 	}
 	return &c, nil
 }
@@ -197,6 +277,60 @@ func (p *Postgres) MarkMissing(ctx context.Context, network, contractID string, 
 	return nil
 }
 
+// SetDeprecation marks an existing contract deprecated, with an optional
+// successor contract ID and note. Verifying a successor — registered on
+// the same network, and a different contract — is the caller's job.
+func (p *Postgres) SetDeprecation(ctx context.Context, network, contractID, successor, note string) error {
+	const q = `
+		UPDATE contracts
+		SET deprecated_since = now(), successor = $3, deprecation_note = $4
+		WHERE network = $1 AND contract_id = $2`
+	tag, err := p.pool.Exec(ctx, q, network, contractID, successor, note)
+	if err != nil {
+		return fmt.Errorf("store: deprecating contract %s: %w", contractID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: contract %s on %s", ErrNotFound, contractID, network)
+	}
+	return nil
+}
+
+// ClearDeprecation lifts the mark, restoring the contract to active use.
+func (p *Postgres) ClearDeprecation(ctx context.Context, network, contractID string) error {
+	const q = `
+		UPDATE contracts
+		SET deprecated_since = NULL, successor = '', deprecation_note = ''
+		WHERE network = $1 AND contract_id = $2`
+	tag, err := p.pool.Exec(ctx, q, network, contractID)
+	if err != nil {
+		return fmt.Errorf("store: clearing deprecation for %s: %w", contractID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: contract %s on %s", ErrNotFound, contractID, network)
+	}
+	return nil
+}
+
+// SetTags replaces a contract's tags with the validated, lowercase tags.
+func (p *Postgres) SetTags(ctx context.Context, network, contractID string, tags []string) error {
+	normalized, err := ValidateTags(tags)
+	if err != nil {
+		return err
+	}
+	if normalized == nil {
+		normalized = []string{}
+	}
+	const q = `UPDATE contracts SET tags = $3 WHERE network = $1 AND contract_id = $2`
+	tag, err := p.pool.Exec(ctx, q, network, contractID, normalized)
+	if err != nil {
+		return fmt.Errorf("store: setting tags for %s: %w", contractID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: contract %s on %s", ErrNotFound, contractID, network)
+	}
+	return nil
+}
+
 // UpdateSource attaches repository metadata to an existing contract.
 func (p *Postgres) UpdateSource(ctx context.Context, network, contractID, sourceURL, sourceCommit string) error {
 	const q = `UPDATE contracts SET source_url = $3, source_commit = $4 WHERE network = $1 AND contract_id = $2`
@@ -206,6 +340,92 @@ func (p *Postgres) UpdateSource(ctx context.Context, network, contractID, source
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("%w: contract %s on %s", ErrNotFound, contractID, network)
+	}
+	return nil
+}
+
+// SetName sets an existing contract's display name.
+func (p *Postgres) SetName(ctx context.Context, network, contractID, name string) error {
+	const q = `UPDATE contracts SET name = $3 WHERE network = $1 AND contract_id = $2`
+	tag, err := p.pool.Exec(ctx, q, network, contractID, name)
+	if err != nil {
+		return fmt.Errorf("store: naming contract %s: %w", contractID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: contract %s on %s", ErrNotFound, contractID, network)
+	}
+	return nil
+}
+
+// UpdateName sets or updates the human-readable name of an existing contract.
+func (p *Postgres) UpdateName(ctx context.Context, network, contractID, name string) error {
+	validated, err := ValidateName(name)
+	if err != nil {
+		return err
+	}
+	const q = `UPDATE contracts SET name = $3 WHERE network = $1 AND contract_id = $2`
+	tag, err := p.pool.Exec(ctx, q, network, contractID, validated)
+	if err != nil {
+		return fmt.Errorf("store: updating name for %s: %w", contractID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: contract %s on %s", ErrNotFound, contractID, network)
+	}
+	return nil
+}
+
+// SetOrigin records who created a contract and in which ledger.
+func (p *Postgres) SetOrigin(ctx context.Context, network, contractID, creator string, ledger uint32) error {
+	const q = `UPDATE contracts SET creator = $3, created_ledger = $4 WHERE network = $1 AND contract_id = $2`
+	tag, err := p.pool.Exec(ctx, q, network, contractID, creator, int64(ledger))
+	if err != nil {
+		return fmt.Errorf("store: recording origin of %s: %w", contractID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: contract %s on %s", ErrNotFound, contractID, network)
+	}
+	return nil
+}
+
+// SetVerified records an accepted publisher claim and the name and source it
+// carried.
+func (p *Postgres) SetVerified(ctx context.Context, network, contractID, name, sourceURL, sourceCommit string, v Verification) error {
+	const q = `
+		UPDATE contracts SET
+			name = $3, source_url = $4, source_commit = $5,
+			verified_by = $6, verified_at = $7, verified_wasm_hash = $8
+		WHERE network = $1 AND contract_id = $2`
+	tag, err := p.pool.Exec(ctx, q, network, contractID, name, sourceURL, sourceCommit,
+		v.Publisher, v.VerifiedAt.UTC(), v.WasmHash)
+	if err != nil {
+		return fmt.Errorf("store: verifying %s: %w", contractID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: contract %s on %s", ErrNotFound, contractID, network)
+	}
+	return nil
+}
+
+// GetState returns a persisted value.
+func (p *Postgres) GetState(ctx context.Context, key string) (string, error) {
+	var value string
+	err := p.pool.QueryRow(ctx, `SELECT value FROM state WHERE key = $1`, key).Scan(&value)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("%w: state %q", ErrNotFound, key)
+	}
+	if err != nil {
+		return "", fmt.Errorf("store: reading state %q: %w", key, err)
+	}
+	return value, nil
+}
+
+// SetState stores a value under key.
+func (p *Postgres) SetState(ctx context.Context, key, value string) error {
+	const q = `
+		INSERT INTO state (key, value) VALUES ($1, $2)
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`
+	if _, err := p.pool.Exec(ctx, q, key, value); err != nil {
+		return fmt.Errorf("store: writing state %q: %w", key, err)
 	}
 	return nil
 }
@@ -228,7 +448,9 @@ func (p *Postgres) Delete(ctx context.Context, network, contractID string) error
 func (p *Postgres) Export(ctx context.Context) (*Snapshot, error) {
 	const contractsQuery = `
 		SELECT network, contract_id, current_wasm_hash, name, source_url, source_commit,
-		       first_seen, last_refreshed, missing_since
+		       first_seen, last_refreshed, missing_since,
+		       implements, tags, deprecated_since, successor, deprecation_note,
+		       creator, created_ledger, verified_by, verified_at, verified_wasm_hash
 		FROM contracts
 		ORDER BY network, contract_id`
 
@@ -245,8 +467,13 @@ func (p *Postgres) Export(ctx context.Context) (*Snapshot, error) {
 		if err := rows.Scan(
 			&c.Network, &c.ContractID, &c.CurrentWasmHash, &c.Name, &c.SourceURL, &c.SourceCommit,
 			&c.FirstSeen, &c.LastRefreshed, &c.MissingSince,
+			&c.Implements, &c.Tags, &c.DeprecatedSince, &c.Successor, &c.DeprecationNote,
+			&c.Creator, &c.CreatedLedger, &c.VerifiedBy, &c.VerifiedAt, &c.VerifiedWasmHash,
 		); err != nil {
 			return nil, fmt.Errorf("store: scanning exported contract: %w", err)
+		}
+		if len(c.Tags) == 0 {
+			c.Tags = nil
 		}
 		index[key(c.Network, c.ContractID)] = len(snapshot.Contracts)
 		snapshot.Contracts = append(snapshot.Contracts, ContractSnapshot{
@@ -296,65 +523,84 @@ func (p *Postgres) Export(ctx context.Context) (*Snapshot, error) {
 }
 
 // Import loads a snapshot in one transaction, preserving every timestamp.
-func (p *Postgres) Import(ctx context.Context, snapshot *Snapshot, merge bool) error {
+// The summary reports how many contracts were inserted and how many were
+// skipped because the registry already held them.
+func (p *Postgres) Import(ctx context.Context, snapshot *Snapshot, merge bool) (ImportSummary, error) {
 	if err := validateSnapshot(snapshot); err != nil {
-		return err
+		return ImportSummary{}, err
 	}
 
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("store: begin import: %w", err)
+		return ImportSummary{}, fmt.Errorf("store: begin import: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op once the tx is committed
 
 	if !merge {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM contracts)`).Scan(&exists); err != nil {
-			return fmt.Errorf("store: checking registry is empty: %w", err)
+			return ImportSummary{}, fmt.Errorf("store: checking registry is empty: %w", err)
 		}
 		if exists {
-			return ErrRegistryNotEmpty
+			return ImportSummary{}, ErrRegistryNotEmpty
 		}
 	}
 
 	const insertContract = `
 		INSERT INTO contracts (
 			network, contract_id, current_wasm_hash, name, source_url, source_commit,
-			first_seen, last_refreshed, missing_since
+			first_seen, last_refreshed, missing_since,
+			implements, tags, deprecated_since, successor, deprecation_note,
+			creator, created_ledger, verified_by, verified_at, verified_wasm_hash
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
 		ON CONFLICT (network, contract_id) DO NOTHING`
 
 	const insertSpec = `
-		INSERT INTO specs (network, contract_id, wasm_hash, spec, symbols, decoded_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO specs (network, contract_id, wasm_hash, spec, symbols, docs_tsv, decoded_at)
+		VALUES ($1, $2, $3, $4, $5, to_tsvector('simple', $6), $7)
 		ON CONFLICT (network, contract_id, wasm_hash) DO NOTHING`
 
+	var sum ImportSummary
 	for _, cs := range snapshot.Contracts {
 		c := cs.Contract
-		if _, err := tx.Exec(ctx, insertContract,
+		tags := c.Tags
+		if tags == nil {
+			tags = []string{}
+		}
+		tag, execErr := tx.Exec(ctx, insertContract,
 			c.Network, c.ContractID, c.CurrentWasmHash, c.Name, c.SourceURL, c.SourceCommit,
-			c.FirstSeen, c.LastRefreshed, c.MissingSince); err != nil {
-			return fmt.Errorf("store: importing contract %s: %w", c.ContractID, err)
+			c.FirstSeen, c.LastRefreshed, c.MissingSince,
+			c.Implements, tags, c.DeprecatedSince, c.Successor, c.DeprecationNote,
+			c.Creator, int64(c.CreatedLedger), c.VerifiedBy, c.VerifiedAt, c.VerifiedWasmHash)
+		if execErr != nil {
+			return ImportSummary{}, fmt.Errorf("store: importing contract %s: %w", c.ContractID, execErr)
+		}
+		// ON CONFLICT DO NOTHING leaves the row untouched when the contract
+		// is already there, so the tag says which happened.
+		if tag.RowsAffected() > 0 {
+			sum.Added++
+		} else {
+			sum.Skipped++
 		}
 
 		for _, version := range cs.Versions {
 			body, err := json.Marshal(version.Interface)
 			if err != nil {
-				return fmt.Errorf("store: encoding imported spec for %s: %w", c.ContractID, err)
+				return ImportSummary{}, fmt.Errorf("store: encoding imported spec for %s: %w", c.ContractID, err)
 			}
 			if _, err := tx.Exec(ctx, insertSpec,
 				c.Network, c.ContractID, version.WasmHash, body,
-				joinSymbols(version.Interface), version.DecodedAt); err != nil {
-				return fmt.Errorf("store: importing spec for %s: %w", c.ContractID, err)
+				joinSymbols(version.Interface), joinDocs(version.Interface), version.DecodedAt); err != nil {
+				return ImportSummary{}, fmt.Errorf("store: importing spec for %s: %w", c.ContractID, err)
 			}
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("store: commit import: %w", err)
+		return ImportSummary{}, fmt.Errorf("store: commit import: %w", err)
 	}
-	return nil
+	return sum, nil
 }
 
 // ListContracts returns a filtered, paged listing ordered by most recently
@@ -373,72 +619,216 @@ func (p *Postgres) ListContracts(ctx context.Context, f ListFilter) (*ContractPa
 	// one list: it cannot say whether "transfer" is a function or a type.
 	// Asking the jsonb keeps that distinction, and costs a scan of one
 	// spec per row rather than a schema change.
+	//
+	// $2 also reaches the doc comments: a query matches either a name or
+	// a word in the docs the GIN-indexed docs_tsv carries, one prefix
+	// query per term at $11. The terms are the lowercase alphanumeric
+	// words matchDocs splits out of the query for the memory store, so
+	// both stores look for exactly the same words. Rows that match by
+	// name rank as name_hit and sort ahead of doc-only matches.
+	//
+	// The rows come from a UNION ALL of four arms rather than one join,
+	// so that a query can use the indexes (migration 19's trigram indexes
+	// on contract_id, name and symbols, and the docs_tsv GIN index). A
+	// single OR spanning both tables of a join cannot use a per-table
+	// index, so it read both tables in full. Each arm filters one table
+	// and leaves out what an earlier arm returned, so a contract arrives
+	// once. The docs arm only narrows on the first term. The WHERE below
+	// keeps the full predicate, so the arms decide how rows are found,
+	// never which rows match. Without a query, only the first arm runs.
+	// countContracts must stay the same.
+	//
+	// The best plan depends on the query text: an index for a rare word, a
+	// sequential scan for one every contract has. A cached statement can
+	// switch to one generic plan for every query after a few runs, so both
+	// statements run as unnamed ones (QueryExecModeDescribeExec), which
+	// Postgres plans against the actual query each time.
 	const q = `
 		WITH matched AS (
 			SELECT c.network, c.contract_id, c.current_wasm_hash, c.name, c.source_url, c.source_commit,
-			       c.first_seen, c.last_refreshed, c.missing_since, COALESCE(s.symbols, '') AS symbols
-			FROM contracts c
-			LEFT JOIN specs s
-			  ON s.network = c.network AND s.contract_id = c.contract_id
-			 AND s.wasm_hash = c.current_wasm_hash
+			       c.first_seen, c.last_refreshed, c.missing_since,
+			       c.implements, c.tags, c.deprecated_since, c.successor, c.deprecation_note,
+			       c.creator, c.created_ledger, c.verified_by, c.verified_at, c.verified_wasm_hash,
+			       COALESCE(c.symbols, '') AS symbols, COALESCE(c.docs_tsv, ''::tsvector) AS docs,
+			       ($2 = '' OR c.contract_id ILIKE '%' || $2 || '%'
+			               OR c.name ILIKE '%' || $2 || '%'
+			               OR c.symbols ILIKE '%' || $2 || '%') AS name_hit
+			FROM (
+			    -- No text query: every contract.
+			    SELECT c.*, s.spec, s.symbols, s.docs_tsv
+			    FROM contracts c
+			    LEFT JOIN specs s
+			      ON s.network = c.network AND s.contract_id = c.contract_id
+			     AND s.wasm_hash = c.current_wasm_hash
+			    WHERE $2 = ''
+			    UNION ALL
+			    -- Contracts whose ID or name matches, through the trigram indexes on
+			    -- contracts. Kept apart from the arm above so that $2 = '' is not
+			    -- ORed into this condition, which would stop it using the indexes.
+			    SELECT c.*, s.spec, s.symbols, s.docs_tsv
+			    FROM contracts c
+			    LEFT JOIN specs s
+			      ON s.network = c.network AND s.contract_id = c.contract_id
+			     AND s.wasm_hash = c.current_wasm_hash
+			    WHERE $2 <> ''
+			      AND (c.contract_id ILIKE '%' || $2 || '%' OR c.name ILIKE '%' || $2 || '%')
+			    UNION ALL
+			    -- Contracts whose current spec names a matching symbol, through the
+			    -- trigram index on specs, less those the ID and name arm returned.
+			    SELECT c.*, s.spec, s.symbols, s.docs_tsv
+			    FROM specs s
+			    JOIN contracts c
+			      ON c.network = s.network AND c.contract_id = s.contract_id
+			     AND c.current_wasm_hash = s.wasm_hash
+			    WHERE $2 <> ''
+			      AND s.symbols ILIKE '%' || $2 || '%'
+			      AND NOT (c.contract_id ILIKE '%' || $2 || '%' OR c.name ILIKE '%' || $2 || '%')
+			    UNION ALL
+			    -- Contracts whose current docs contain the first doc term, through the
+			    -- docs_tsv GIN index, less those the two arms above returned. The WHERE
+			    -- below still requires every term.
+			    SELECT c.*, s.spec, s.symbols, s.docs_tsv
+			    FROM specs s
+			    JOIN contracts c
+			      ON c.network = s.network AND c.contract_id = s.contract_id
+			     AND c.current_wasm_hash = s.wasm_hash
+			    WHERE $2 <> ''
+			      AND s.docs_tsv @@ to_tsquery('simple', ($11::text[])[1] || ':*')
+			      AND NOT (c.contract_id ILIKE '%' || $2 || '%' OR c.name ILIKE '%' || $2 || '%'
+			               OR s.symbols ILIKE '%' || $2 || '%')
+			) c
 			WHERE ($1 = '' OR c.network = $1)
 			  AND ($2 = '' OR c.contract_id ILIKE '%' || $2 || '%'
 			               OR c.name ILIKE '%' || $2 || '%'
-			               OR s.symbols ILIKE '%' || $2 || '%')
+			               OR c.symbols ILIKE '%' || $2 || '%'
+			               OR (cardinality(COALESCE($11::text[], '{}'::text[])) > 0
+			                   AND NOT EXISTS (
+			                       SELECT 1
+			                       FROM unnest(COALESCE($11::text[], '{}'::text[])) AS term(word)
+			                       WHERE NOT (COALESCE(c.docs_tsv, ''::tsvector) @@ to_tsquery('simple', term.word || ':*')))))
 			  AND NOT EXISTS (
 			      SELECT 1 FROM unnest(COALESCE($3::text[], '{}'::text[])) AS want(name)
 			      WHERE NOT EXISTS (
-			          SELECT 1 FROM jsonb_array_elements(COALESCE(s.spec->'functions', '[]'::jsonb)) AS f
+			          SELECT 1 FROM jsonb_array_elements(COALESCE(c.spec->'functions', '[]'::jsonb)) AS f
 			          WHERE f->>'name' = want.name))
 			  AND NOT EXISTS (
 			      SELECT 1 FROM unnest(COALESCE($4::text[], '{}'::text[])) AS want(name)
 			      WHERE NOT EXISTS (
-			          SELECT 1 FROM jsonb_array_elements(COALESCE(s.spec->'types'->'structs', '[]'::jsonb)) AS t
+			          SELECT 1 FROM jsonb_array_elements(COALESCE(c.spec->'types'->'structs', '[]'::jsonb)) AS t
 			          WHERE t->>'name' = want.name
 			          UNION ALL
-			          SELECT 1 FROM jsonb_array_elements(COALESCE(s.spec->'types'->'unions', '[]'::jsonb)) AS t
+			          SELECT 1 FROM jsonb_array_elements(COALESCE(c.spec->'types'->'unions', '[]'::jsonb)) AS t
 			          WHERE t->>'name' = want.name
 			          UNION ALL
-			          SELECT 1 FROM jsonb_array_elements(COALESCE(s.spec->'types'->'enums', '[]'::jsonb)) AS t
+			          SELECT 1 FROM jsonb_array_elements(COALESCE(c.spec->'types'->'enums', '[]'::jsonb)) AS t
 			          WHERE t->>'name' = want.name
 			          UNION ALL
-			          SELECT 1 FROM jsonb_array_elements(COALESCE(s.spec->'types'->'error_enums', '[]'::jsonb)) AS t
+			          SELECT 1 FROM jsonb_array_elements(COALESCE(c.spec->'types'->'error_enums', '[]'::jsonb)) AS t
 			          WHERE t->>'name' = want.name))
+			  AND (COALESCE(cardinality($5::text[]), 0) = 0 OR c.implements @> $5::text[])
+			  AND (COALESCE(cardinality($13::text[]), 0) = 0 OR c.tags @> $13::text[])
 		)
 		SELECT network, contract_id, current_wasm_hash, name, source_url, source_commit, first_seen, last_refreshed,
-		       missing_since, symbols, count(*) OVER () AS total
+		       missing_since, implements, tags, deprecated_since, successor, deprecation_note,
+		       creator, created_ledger, verified_by, verified_at, verified_wasm_hash,
+		       symbols, name_hit, count(*) OVER () AS total
 		FROM matched
-		ORDER BY last_refreshed DESC, contract_id
-		LIMIT $5 OFFSET $6`
+		WHERE ($8::timestamptz IS NULL
+		       OR (CASE WHEN name_hit THEN 0 ELSE 1 END) > $12
+		       OR ((CASE WHEN name_hit THEN 0 ELSE 1 END) = $12
+		           AND (last_refreshed < $8
+		                OR (last_refreshed = $8
+		                    AND (contract_id > $9
+		                         OR (contract_id = $9 AND network > $10))))))
+		ORDER BY (CASE WHEN name_hit THEN 0 ELSE 1 END), last_refreshed DESC, contract_id, network
+		LIMIT ($6+1) OFFSET $7`
 
-	rows, err := p.pool.Query(ctx, q, f.Network, escapeLike(f.Query), f.Functions, f.Types, f.Limit, f.Offset)
+	// The cursor pages by key: strictly after the row the cursor names,
+	// in the very order the listing sorts. One more row than the page
+	// needs is fetched so the answer can say whether a following page
+	// exists; the extra row is dropped below.
+	var cursorTime *time.Time
+	var cursorID, cursorNetwork string
+	var cursorTier int
+	if f.Cursor != "" {
+		if f.Offset != 0 {
+			return nil, errors.New("store: a cursor and an offset are exclusive")
+		}
+		cur, err := decodeListCursor(f.Cursor)
+		if err != nil {
+			return nil, err
+		}
+		t, err := time.Parse(time.RFC3339Nano, cur.LastRefreshed)
+		if err != nil {
+			return nil, fmt.Errorf("%w: bad timestamp %q", ErrMalformedCursor, cur.LastRefreshed)
+		}
+		cursorTime = &t
+		cursorID, cursorNetwork = cur.ContractID, cur.Network
+		// The SQL ranks a name hit 0 and a doc-only match 1; the cursor
+		// carries the rank of the row it was minted from.
+		cursorTier = cur.Rank
+	}
+
+	rows, err := p.pool.Query(ctx, q, pgx.QueryExecModeDescribeExec, f.Network, escapeLike(f.Query), f.Functions, f.Types, f.Implements, f.Limit, f.Offset,
+		cursorTime, cursorID, cursorNetwork, docMatchLower(f.Query), cursorTier, f.Tags)
 	if err != nil {
 		return nil, fmt.Errorf("store: listing contracts: %w", err)
 	}
 	defer rows.Close()
 
 	page := &ContractPage{Contracts: []Contract{}}
+	fetched := []Contract{}
+	ranks := []int{}
 	for rows.Next() {
 		var c Contract
 		var symbols string
+		var nameHit bool
 		var total int
 		if err := rows.Scan(
 			&c.Network, &c.ContractID, &c.CurrentWasmHash, &c.Name, &c.SourceURL, &c.SourceCommit,
-			&c.FirstSeen, &c.LastRefreshed, &c.MissingSince, &symbols, &total,
+			&c.FirstSeen, &c.LastRefreshed, &c.MissingSince,
+			&c.Implements, &c.Tags, &c.DeprecatedSince, &c.Successor, &c.DeprecationNote,
+			&c.Creator, &c.CreatedLedger, &c.VerifiedBy, &c.VerifiedAt, &c.VerifiedWasmHash,
+			&symbols, &nameHit, &total,
 		); err != nil {
 			return nil, fmt.Errorf("store: scanning contract: %w", err)
 		}
+		if len(c.Tags) == 0 {
+			c.Tags = nil
+		}
+		// An unqueried listing computes name_hit true for every row, but
+		// its rank is meaningless: it sorts on refresh time alone, and the
+		// cursors it mints sit at the name tier the decode treats as 0.
+		rank := 0
+		if f.Query != "" {
+			rank = docRank(nameHit)
+		}
 		c.Matches = matchSymbols(symbols, f.Query)
-		page.Contracts = append(page.Contracts, c)
 		page.Total = total
+		fetched = append(fetched, c)
+		ranks = append(ranks, rank)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: listing contracts: %w", err)
 	}
 
+	// The extra row proves a following page exists; everything the page
+	// itself wants is the rows before it.
+	if len(fetched) > f.Limit {
+		fetched = fetched[:f.Limit]
+		next, err := encodeListCursor(fetched[f.Limit-1], ranks[f.Limit-1])
+		if err != nil {
+			return nil, err
+		}
+		page.Next = next
+	}
+	if fetched != nil {
+		page.Contracts = fetched
+	}
+
 	// The window function only reports a total on rows that came back, so a
 	// page past the end needs a separate count to stay accurate.
-	if len(page.Contracts) == 0 && f.Offset > 0 {
+	if len(page.Contracts) == 0 && (f.Offset > 0 || f.Cursor != "") {
 		total, err := p.countContracts(ctx, f)
 		if err != nil {
 			return nil, err
@@ -464,6 +854,8 @@ func (p *Postgres) ListContractsByWasm(ctx context.Context, f WasmFilter) (*Wasm
 	const q = `
 		SELECT c.network, c.contract_id, c.current_wasm_hash, c.name, c.source_url, c.source_commit,
 		       c.first_seen, c.last_refreshed, c.missing_since,
+		       c.implements, c.tags, c.deprecated_since, c.successor, c.deprecation_note,
+		       c.creator, c.created_ledger, c.verified_by, c.verified_at, c.verified_wasm_hash,
 		       c.current_wasm_hash = $2 AS current,
 		       count(*) OVER () AS total
 		FROM contracts c
@@ -487,9 +879,15 @@ func (p *Postgres) ListContractsByWasm(ctx context.Context, f WasmFilter) (*Wasm
 		var total int
 		if err := rows.Scan(
 			&c.Network, &c.ContractID, &c.CurrentWasmHash, &c.Name, &c.SourceURL, &c.SourceCommit,
-			&c.FirstSeen, &c.LastRefreshed, &c.MissingSince, &c.Current, &total,
+			&c.FirstSeen, &c.LastRefreshed, &c.MissingSince,
+			&c.Implements, &c.Tags, &c.DeprecatedSince, &c.Successor, &c.DeprecationNote,
+			&c.Creator, &c.CreatedLedger, &c.VerifiedBy, &c.VerifiedAt, &c.VerifiedWasmHash,
+			&c.Current, &total,
 		); err != nil {
 			return nil, fmt.Errorf("store: scanning contract: %w", err)
+		}
+		if len(c.Tags) == 0 {
+			c.Tags = nil
 		}
 		page.Contracts = append(page.Contracts, c)
 		page.Total = total
@@ -592,7 +990,8 @@ func (p *Postgres) Stats(ctx context.Context) (*Stats, error) {
 	}
 
 	const latestQ = `
-		SELECT network, contract_id, current_wasm_hash, name, source_url, source_commit, first_seen, last_refreshed, missing_since
+		SELECT network, contract_id, current_wasm_hash, name, source_url, source_commit, first_seen, last_refreshed, missing_since,
+		       implements, tags, creator, created_ledger, verified_by, verified_at, verified_wasm_hash
 		FROM contracts
 		ORDER BY first_seen DESC, contract_id
 		LIMIT 1`
@@ -601,7 +1000,8 @@ func (p *Postgres) Stats(ctx context.Context) (*Stats, error) {
 	err = p.pool.QueryRow(ctx, latestQ).Scan(
 		&latest.Network, &latest.ContractID, &latest.CurrentWasmHash, &latest.Name,
 		&latest.SourceURL, &latest.SourceCommit, &latest.FirstSeen, &latest.LastRefreshed,
-		&latest.MissingSince,
+		&latest.MissingSince, &latest.Implements, &latest.Tags,
+		&latest.Creator, &latest.CreatedLedger, &latest.VerifiedBy, &latest.VerifiedAt, &latest.VerifiedWasmHash,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return stats, nil
@@ -609,8 +1009,137 @@ func (p *Postgres) Stats(ctx context.Context) (*Stats, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: loading most recently registered contract: %w", err)
 	}
+	if len(latest.Tags) == 0 {
+		latest.Tags = nil
+	}
 	stats.Latest = &latest
 	return stats, nil
+}
+
+// StatsDetail returns Stats plus the symbols current interfaces share most
+// and the newest registrations.
+func (p *Postgres) StatsDetail(ctx context.Context) (*StatsDetail, error) {
+	stats, err := p.Stats(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	const functionsQ = `
+		SELECT f->>'name' AS symbol, count(*) AS total
+		FROM contracts c
+		JOIN specs s
+		  ON s.network = c.network AND s.contract_id = c.contract_id
+		 AND s.wasm_hash = c.current_wasm_hash
+		CROSS JOIN LATERAL jsonb_array_elements(
+			CASE WHEN jsonb_typeof(s.spec->'functions') = 'array'
+			     THEN s.spec->'functions' ELSE '[]'::jsonb END
+		) AS f
+		WHERE COALESCE(f->>'name', '') <> ''
+		GROUP BY 1
+		ORDER BY total DESC, 1
+		LIMIT $1`
+
+	topFunctions, err := p.statsSymbols(ctx, functionsQ)
+	if err != nil {
+		return nil, err
+	}
+
+	const typesQ = `
+		SELECT t->>'name' AS symbol, count(*) AS total
+		FROM contracts c
+		JOIN specs s
+		  ON s.network = c.network AND s.contract_id = c.contract_id
+		 AND s.wasm_hash = c.current_wasm_hash
+		CROSS JOIN LATERAL (
+			SELECT jsonb_array_elements(
+				CASE WHEN jsonb_typeof(s.spec->'types'->'structs') = 'array'
+				     THEN s.spec->'types'->'structs' ELSE '[]'::jsonb END) AS t
+			UNION ALL
+			SELECT jsonb_array_elements(
+				CASE WHEN jsonb_typeof(s.spec->'types'->'unions') = 'array'
+				     THEN s.spec->'types'->'unions' ELSE '[]'::jsonb END)
+			UNION ALL
+			SELECT jsonb_array_elements(
+				CASE WHEN jsonb_typeof(s.spec->'types'->'enums') = 'array'
+				     THEN s.spec->'types'->'enums' ELSE '[]'::jsonb END)
+			UNION ALL
+			SELECT jsonb_array_elements(
+				CASE WHEN jsonb_typeof(s.spec->'types'->'error_enums') = 'array'
+				     THEN s.spec->'types'->'error_enums' ELSE '[]'::jsonb END)
+		) AS types
+		WHERE COALESCE(t->>'name', '') <> ''
+		GROUP BY 1
+		ORDER BY total DESC, 1
+		LIMIT $1`
+
+	topTypes, err := p.statsSymbols(ctx, typesQ)
+	if err != nil {
+		return nil, err
+	}
+
+	const recentQ = `
+		SELECT network, contract_id, current_wasm_hash, name, source_url, source_commit, first_seen, last_refreshed, missing_since,
+		       creator, created_ledger, verified_by, verified_at, verified_wasm_hash
+		FROM contracts
+		ORDER BY first_seen DESC, contract_id, network
+		LIMIT $1`
+
+	rows, err := p.pool.Query(ctx, recentQ, StatsRecentContracts)
+	if err != nil {
+		return nil, fmt.Errorf("store: listing recent registrations: %w", err)
+	}
+	defer rows.Close()
+
+	recent := []Contract{}
+	for rows.Next() {
+		var c Contract
+		if err := rows.Scan(
+			&c.Network, &c.ContractID, &c.CurrentWasmHash, &c.Name,
+			&c.SourceURL, &c.SourceCommit, &c.FirstSeen, &c.LastRefreshed,
+			&c.MissingSince,
+			&c.Creator, &c.CreatedLedger, &c.VerifiedBy, &c.VerifiedAt, &c.VerifiedWasmHash,
+		); err != nil {
+			return nil, fmt.Errorf("store: scanning recent registration: %w", err)
+		}
+		recent = append(recent, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: listing recent registrations: %w", err)
+	}
+
+	detail := &StatsDetail{
+		Stats:           *stats,
+		TopFunctions:    topFunctions,
+		TopTypes:        topTypes,
+		RecentContracts: recent,
+	}
+	if len(recent) > 0 {
+		latest := recent[0]
+		detail.Latest = &latest
+	}
+	return detail, nil
+}
+
+// statsSymbols runs one of StatsDetail's symbol aggregates.
+func (p *Postgres) statsSymbols(ctx context.Context, q string) ([]StatsSymbol, error) {
+	rows, err := p.pool.Query(ctx, q, StatsTopSymbols)
+	if err != nil {
+		return nil, fmt.Errorf("store: listing top symbols: %w", err)
+	}
+	defer rows.Close()
+
+	symbols := []StatsSymbol{}
+	for rows.Next() {
+		var symbol StatsSymbol
+		if err := rows.Scan(&symbol.Name, &symbol.Count); err != nil {
+			return nil, fmt.Errorf("store: scanning top symbol: %w", err)
+		}
+		symbols = append(symbols, symbol)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: listing top symbols: %w", err)
+	}
+	return symbols, nil
 }
 
 // ListUpgrades returns recent interface upgrades, newest first.
@@ -700,40 +1229,293 @@ func (p *Postgres) countUpgrades(ctx context.Context, network string) (int, erro
 
 func (p *Postgres) countContracts(ctx context.Context, f ListFilter) (int, error) {
 	// Must mirror ListContracts' predicate, or a page past the end would
-	// report a different total from the pages before it.
+	// report a different total from the pages before it. $6 is the
+	// doc-search term array the listing statement gets as $11. It runs
+	// as an unnamed statement for the reason ListContracts gives.
 	const q = `
 		SELECT count(*)
-		FROM contracts c
-		LEFT JOIN specs s
-		  ON s.network = c.network AND s.contract_id = c.contract_id
-		 AND s.wasm_hash = c.current_wasm_hash
+		FROM (
+		    -- No text query: every contract.
+		    SELECT c.*, s.spec, s.symbols, s.docs_tsv
+		    FROM contracts c
+		    LEFT JOIN specs s
+		      ON s.network = c.network AND s.contract_id = c.contract_id
+		     AND s.wasm_hash = c.current_wasm_hash
+		    WHERE $2 = ''
+		    UNION ALL
+		    -- Contracts whose ID or name matches, through the trigram indexes on
+		    -- contracts. Kept apart from the arm above so that $2 = '' is not
+		    -- ORed into this condition, which would stop it using the indexes.
+		    SELECT c.*, s.spec, s.symbols, s.docs_tsv
+		    FROM contracts c
+		    LEFT JOIN specs s
+		      ON s.network = c.network AND s.contract_id = c.contract_id
+		     AND s.wasm_hash = c.current_wasm_hash
+		    WHERE $2 <> ''
+		      AND (c.contract_id ILIKE '%' || $2 || '%' OR c.name ILIKE '%' || $2 || '%')
+		    UNION ALL
+		    -- Contracts whose current spec names a matching symbol, through the
+		    -- trigram index on specs, less those the ID and name arm returned.
+		    SELECT c.*, s.spec, s.symbols, s.docs_tsv
+		    FROM specs s
+		    JOIN contracts c
+		      ON c.network = s.network AND c.contract_id = s.contract_id
+		     AND c.current_wasm_hash = s.wasm_hash
+		    WHERE $2 <> ''
+		      AND s.symbols ILIKE '%' || $2 || '%'
+		      AND NOT (c.contract_id ILIKE '%' || $2 || '%' OR c.name ILIKE '%' || $2 || '%')
+		    UNION ALL
+		    -- Contracts whose current docs contain the first doc term, through the
+		    -- docs_tsv GIN index, less those the two arms above returned. The WHERE
+		    -- below still requires every term.
+		    SELECT c.*, s.spec, s.symbols, s.docs_tsv
+		    FROM specs s
+		    JOIN contracts c
+		      ON c.network = s.network AND c.contract_id = s.contract_id
+		     AND c.current_wasm_hash = s.wasm_hash
+		    WHERE $2 <> ''
+		      AND s.docs_tsv @@ to_tsquery('simple', ($6::text[])[1] || ':*')
+		      AND NOT (c.contract_id ILIKE '%' || $2 || '%' OR c.name ILIKE '%' || $2 || '%'
+		               OR s.symbols ILIKE '%' || $2 || '%')
+		) c
 		WHERE ($1 = '' OR c.network = $1)
 		  AND ($2 = '' OR c.contract_id ILIKE '%' || $2 || '%'
 		               OR c.name ILIKE '%' || $2 || '%'
-		               OR s.symbols ILIKE '%' || $2 || '%')
+		               OR c.symbols ILIKE '%' || $2 || '%'
+		               OR (cardinality(COALESCE($6::text[], '{}'::text[])) > 0
+		                   AND NOT EXISTS (
+		                       SELECT 1
+		                       FROM unnest(COALESCE($6::text[], '{}'::text[])) AS term(word)
+		                       WHERE NOT (COALESCE(c.docs_tsv, ''::tsvector) @@ to_tsquery('simple', term.word || ':*')))))
 		  AND NOT EXISTS (
 		      SELECT 1 FROM unnest(COALESCE($3::text[], '{}'::text[])) AS want(name)
 		      WHERE NOT EXISTS (
-		          SELECT 1 FROM jsonb_array_elements(COALESCE(s.spec->'functions', '[]'::jsonb)) AS f
+		          SELECT 1 FROM jsonb_array_elements(COALESCE(c.spec->'functions', '[]'::jsonb)) AS f
 		          WHERE f->>'name' = want.name))
 		  AND NOT EXISTS (
 		      SELECT 1 FROM unnest(COALESCE($4::text[], '{}'::text[])) AS want(name)
 		      WHERE NOT EXISTS (
-		          SELECT 1 FROM jsonb_array_elements(COALESCE(s.spec->'types'->'structs', '[]'::jsonb)) AS t
+		          SELECT 1 FROM jsonb_array_elements(COALESCE(c.spec->'types'->'structs', '[]'::jsonb)) AS t
 		          WHERE t->>'name' = want.name
 		          UNION ALL
-		          SELECT 1 FROM jsonb_array_elements(COALESCE(s.spec->'types'->'unions', '[]'::jsonb)) AS t
+		          SELECT 1 FROM jsonb_array_elements(COALESCE(c.spec->'types'->'unions', '[]'::jsonb)) AS t
 		          WHERE t->>'name' = want.name
 		          UNION ALL
-		          SELECT 1 FROM jsonb_array_elements(COALESCE(s.spec->'types'->'enums', '[]'::jsonb)) AS t
+		          SELECT 1 FROM jsonb_array_elements(COALESCE(c.spec->'types'->'enums', '[]'::jsonb)) AS t
 		          WHERE t->>'name' = want.name
 		          UNION ALL
-		          SELECT 1 FROM jsonb_array_elements(COALESCE(s.spec->'types'->'error_enums', '[]'::jsonb)) AS t
-		          WHERE t->>'name' = want.name))`
+		          SELECT 1 FROM jsonb_array_elements(COALESCE(c.spec->'types'->'error_enums', '[]'::jsonb)) AS t
+		          WHERE t->>'name' = want.name))
+		  AND (COALESCE(cardinality($5::text[]), 0) = 0 OR c.implements @> $5::text[])
+		  AND (COALESCE(cardinality($7::text[]), 0) = 0 OR c.tags @> $7::text[])`
 
 	var total int
-	if err := p.pool.QueryRow(ctx, q, f.Network, escapeLike(f.Query), f.Functions, f.Types).Scan(&total); err != nil {
+	if err := p.pool.QueryRow(ctx, q, pgx.QueryExecModeDescribeExec, f.Network, escapeLike(f.Query), f.Functions, f.Types, f.Implements, docMatchLower(f.Query), f.Tags).Scan(&total); err != nil {
 		return 0, fmt.Errorf("store: counting contracts: %w", err)
+	}
+	return total, nil
+}
+
+// Subscribe creates a new webhook subscription for the given network and
+// contract IDs. Returns the subscription ID (which also serves as the
+// secret for HMAC signing and deletion).
+func (p *Postgres) Subscribe(ctx context.Context, network string, contractIDs []string, url string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	id, err := newSubscriptionSecret()
+	if err != nil {
+		return "", err
+	}
+
+	const q = `
+		INSERT INTO subscriptions (id, network, contract_ids, url, active, created_at)
+		VALUES ($1, $2, $3, $4, true, now())
+		ON CONFLICT (id) DO NOTHING
+		RETURNING id`
+	var insertedID string
+	err = p.pool.QueryRow(ctx, q, id, network, strings.Join(contractIDs, ","), url).Scan(&insertedID)
+	if err != nil {
+		return "", fmt.Errorf("store: subscribing: %w", err)
+	}
+	return insertedID, nil
+}
+
+// ListSubscriptions returns all subscriptions, active and inactive.
+func (p *Postgres) ListSubscriptions(ctx context.Context) ([]SubscriptionListItem, error) {
+	const q = `
+		SELECT id, network, contract_ids, active, created_at
+		FROM subscriptions
+		ORDER BY created_at DESC`
+
+	rows, err := p.pool.Query(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("store: listing subscriptions: %w", err)
+	}
+	defer rows.Close()
+
+	items := []SubscriptionListItem{}
+	for rows.Next() {
+		var id, network string
+		var contractIDsStr string
+		var active bool
+		var createdAt time.Time
+		if err := rows.Scan(&id, &network, &contractIDsStr, &active, &createdAt); err != nil {
+			return nil, fmt.Errorf("store: scanning subscription: %w", err)
+		}
+		contractIDs := strings.Split(contractIDsStr, ",")
+		if len(contractIDs) == 1 && contractIDs[0] == "" {
+			contractIDs = nil
+		}
+		items = append(items, SubscriptionListItem{
+			ID:        id,
+			Network:   network,
+			Contracts: len(contractIDs),
+			Active:    active,
+			CreatedAt: createdAt.UTC().Format(time.RFC3339),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: listing subscriptions: %w", err)
+	}
+	return items, nil
+}
+
+// GetSubscription returns a subscription by its secret (ID).
+func (p *Postgres) GetSubscription(ctx context.Context, secret string) (*Subscription, error) {
+	const q = `SELECT id, network, contract_ids, url, active, created_at FROM subscriptions WHERE id = $1`
+	var id, network, contractIDsStr, url string
+	var active bool
+	var createdAt time.Time
+	err := p.pool.QueryRow(ctx, q, secret).Scan(&id, &network, &contractIDsStr, &url, &active, &createdAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("%w: subscription not found", ErrNotFound)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: getting subscription: %w", err)
+	}
+	contractIDs := strings.Split(contractIDsStr, ",")
+	if len(contractIDs) == 1 && contractIDs[0] == "" {
+		contractIDs = nil
+	}
+	sub := Subscription{
+		ID:          id,
+		Network:     network,
+		ContractIDs: contractIDs,
+		URL:         url,
+		Active:      active,
+		CreatedAt:   createdAt,
+	}
+	return &sub, nil
+}
+
+// MarkSubscriptionInactive marks a subscription as inactive.
+func (p *Postgres) MarkSubscriptionInactive(ctx context.Context, secret string) error {
+	const q = `UPDATE subscriptions SET active = false WHERE id = $1`
+	tag, err := p.pool.Exec(ctx, q, secret)
+	if err != nil {
+		return fmt.Errorf("store: marking subscription inactive: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: subscription not found", ErrNotFound)
+	}
+	return nil
+}
+
+// Unsubscribe removes a subscription by its secret (ID).
+func (p *Postgres) Unsubscribe(ctx context.Context, secret string) error {
+	const q = `DELETE FROM subscriptions WHERE id = $1`
+	tag, err := p.pool.Exec(ctx, q, secret)
+	if err != nil {
+		return fmt.Errorf("store: unsubscribing: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: subscription not found", ErrNotFound)
+	}
+	return nil
+}
+
+// RecordAudit appends a write event to the Postgres audit_log table.
+func (p *Postgres) RecordAudit(ctx context.Context, entry AuditEntry) error {
+	if strings.TrimSpace(entry.Action) == "" || strings.TrimSpace(entry.Network) == "" || strings.TrimSpace(entry.ContractID) == "" {
+		return errors.New("store: audit entry requires action, network and contract ID")
+	}
+	if entry.CreatedAt.IsZero() {
+		const q = `
+			INSERT INTO audit_log (action, network, contract_id, client_ip, token_name)
+			VALUES ($1, $2, $3, $4, $5)`
+		if _, err := p.pool.Exec(ctx, q, entry.Action, entry.Network, entry.ContractID, entry.ClientIP, entry.TokenName); err != nil {
+			return fmt.Errorf("store: recording audit entry: %w", err)
+		}
+		return nil
+	}
+	const q = `
+		INSERT INTO audit_log (action, network, contract_id, client_ip, token_name, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6)`
+	if _, err := p.pool.Exec(ctx, q, entry.Action, entry.Network, entry.ContractID, entry.ClientIP, entry.TokenName, entry.CreatedAt.UTC()); err != nil {
+		return fmt.Errorf("store: recording audit entry: %w", err)
+	}
+	return nil
+}
+
+// ListAudit returns filtered audit entries ordered newest first.
+func (p *Postgres) ListAudit(ctx context.Context, f AuditFilter) (*AuditPage, error) {
+	f.Normalize()
+
+	const q = `
+		SELECT id, action, network, contract_id, client_ip, token_name, created_at,
+		       count(*) OVER () AS total
+		FROM audit_log
+		WHERE ($1 = '' OR network = $1)
+		  AND ($2 = '' OR contract_id = $2)
+		  AND ($3 = '' OR action = $3)
+		ORDER BY created_at DESC, id DESC
+		LIMIT $4 OFFSET $5`
+
+	rows, err := p.pool.Query(ctx, q, f.Network, f.ContractID, f.Action, f.Limit, f.Offset)
+	if err != nil {
+		return nil, fmt.Errorf("store: listing audit log: %w", err)
+	}
+	defer rows.Close()
+
+	page := &AuditPage{Entries: []AuditEntry{}}
+	for rows.Next() {
+		var entry AuditEntry
+		var total int
+		if err := rows.Scan(
+			&entry.ID, &entry.Action, &entry.Network, &entry.ContractID,
+			&entry.ClientIP, &entry.TokenName, &entry.CreatedAt, &total,
+		); err != nil {
+			return nil, fmt.Errorf("store: scanning audit entry: %w", err)
+		}
+		page.Entries = append(page.Entries, entry)
+		page.Total = total
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: listing audit log: %w", err)
+	}
+
+	if len(page.Entries) == 0 && f.Offset > 0 {
+		total, err := p.countAudit(ctx, f)
+		if err != nil {
+			return nil, err
+		}
+		page.Total = total
+	}
+
+	return page, nil
+}
+
+func (p *Postgres) countAudit(ctx context.Context, f AuditFilter) (int, error) {
+	const q = `
+		SELECT count(*)
+		FROM audit_log
+		WHERE ($1 = '' OR network = $1)
+		  AND ($2 = '' OR contract_id = $2)
+		  AND ($3 = '' OR action = $3)`
+	var total int
+	if err := p.pool.QueryRow(ctx, q, f.Network, f.ContractID, f.Action).Scan(&total); err != nil {
+		return 0, fmt.Errorf("store: counting audit log: %w", err)
 	}
 	return total, nil
 }
@@ -745,7 +1527,7 @@ func (p *Postgres) GetSpec(ctx context.Context, network, contractID, wasmHash st
 	// defined by the contract row rather than by insertion order, which
 	// matters if a contract is ever rolled back to an earlier WASM.
 	const q = `
-		SELECT s.id, s.network, s.contract_id, s.wasm_hash, s.spec, s.decoded_at
+		SELECT s.id, s.network, s.contract_id, s.wasm_hash, s.spec, s.decoded_at, s.observed_ledger
 		FROM specs s
 		JOIN contracts c ON c.network = s.network AND c.contract_id = s.contract_id
 		WHERE s.network = $1
@@ -755,7 +1537,7 @@ func (p *Postgres) GetSpec(ctx context.Context, network, contractID, wasmHash st
 	var s Spec
 	var body []byte
 	err := p.pool.QueryRow(ctx, q, network, contractID, wasmHash).Scan(
-		&s.ID, &s.Network, &s.ContractID, &s.WasmHash, &body, &s.DecodedAt,
+		&s.ID, &s.Network, &s.ContractID, &s.WasmHash, &body, &s.DecodedAt, &s.ObservedLedger,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, specNotFound(network, contractID, wasmHash)
@@ -777,7 +1559,7 @@ func (p *Postgres) GetSpec(ctx context.Context, network, contractID, wasmHash st
 // flagging whichever one the contract currently runs.
 func (p *Postgres) ListVersions(ctx context.Context, network, contractID string) ([]SpecVersion, error) {
 	const q = `
-		SELECT s.wasm_hash, s.decoded_at, s.wasm_hash = c.current_wasm_hash AS current
+		SELECT s.wasm_hash, s.decoded_at, s.wasm_hash = c.current_wasm_hash AS current, s.observed_ledger
 		FROM specs s
 		JOIN contracts c ON c.network = s.network AND c.contract_id = s.contract_id
 		WHERE s.network = $1 AND s.contract_id = $2
@@ -792,8 +1574,15 @@ func (p *Postgres) ListVersions(ctx context.Context, network, contractID string)
 	versions := []SpecVersion{}
 	for rows.Next() {
 		var v SpecVersion
-		if err := rows.Scan(&v.WasmHash, &v.DecodedAt, &v.Current); err != nil {
+		var versionID string
+		if err := rows.Scan(&versionID, &v.DecodedAt, &v.Current, &v.ObservedLedger); err != nil {
 			return nil, fmt.Errorf("store: scanning version: %w", err)
+		}
+		if versionID == model.StellarAssetContractIdentifier {
+			v.InterfaceID = versionID
+			v.Builtin = true
+		} else {
+			v.WasmHash = versionID
 		}
 		versions = append(versions, v)
 	}

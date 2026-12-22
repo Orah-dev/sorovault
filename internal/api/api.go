@@ -2,19 +2,25 @@
 //
 // The API is read-mostly: the only write is registering or refreshing a
 // contract, which does not change the contract itself, only what SoroVault
-// knows about it. There is no authentication — deployment is expected to put
-// the service behind whatever the operator already uses.
+// knows about it. There is no authentication by default — deployment is
+// expected to put the service behind whatever the operator already uses —
+// and when API tokens are configured, write endpoints require a bearer
+// credential while reads stay public.
 package api
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -25,7 +31,9 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/soroworks/sorovault/internal/attest"
 	"github.com/soroworks/sorovault/internal/codegen"
+	"github.com/soroworks/sorovault/internal/model"
 	"github.com/soroworks/sorovault/internal/refresher"
 	"github.com/soroworks/sorovault/internal/registry"
 	"github.com/soroworks/sorovault/internal/spec"
@@ -36,14 +44,30 @@ import (
 
 // Server holds the API's dependencies.
 type Server struct {
-	reg   *registry.Registry
-	log   *slog.Logger
-	cache *interfaceCache
+	reg       *registry.Registry
+	log       *slog.Logger
+	cache     *interfaceCache
+	rateLimit *clientLimiter
+	broker    *refresher.Broker
 
 	// lastSweep, when set, reports the most recent automatic refresh
 	// sweep. It is nil when refresh is disabled, and GET /api/stats then
 	// omits the field.
 	lastSweep func() (refresher.SweepRecord, bool)
+
+	// signer, when set, signs interface responses. keys is every public key
+	// published at GET /api/keys: the signer's, then any retired ones.
+	signer *attest.Signer
+	keys   []attest.Key
+
+	// readOnly marks a mirror that refuses writes. It is read once, when
+	// Routes mounts, so a server's mode is fixed at startup.
+	readOnly bool
+
+	// tokens are the bearer credentials writes must present. Empty keeps
+	// every write public, as the API has always behaved; they are held
+	// here and compared in constant time, and never logged or echoed.
+	tokens []string
 }
 
 // NewServer builds an API server over a registry.
@@ -51,7 +75,30 @@ func NewServer(reg *registry.Registry, log *slog.Logger) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Server{reg: reg, log: log, cache: newInterfaceCache(interfaceCacheBytes)}
+	return &Server{
+		reg:    reg,
+		log:    log,
+		cache:  newInterfaceCache(interfaceCacheBytes),
+		broker: refresher.NewBroker(refresher.BrokerOptions{}),
+	}
+}
+
+// SetReadOnly makes the server's write routes refuse with 405 instead of
+// running: reads stay public, and the automatic refresher outside the API
+// keeps the registry current. Call it before Routes mounts the routes,
+// where the choice between a real handler and a refusal is made once. It
+// mirrors SetLastSweep, which serve also sets at startup.
+func (s *Server) SetReadOnly(readOnly bool) {
+	s.readOnly = readOnly
+}
+
+// SetAPITokens requires write routes to present one of the given bearer
+// tokens. Call it before Routes mounts, where the gate is built once.
+// An empty list keeps every write public; values are compared in constant
+// time, and nothing logs or echoes them, matching how the config keeps
+// them out of trouble.
+func (s *Server) SetAPITokens(tokens []string) {
+	s.tokens = tokens
 }
 
 // SetLastSweep makes GET /api/stats report the most recent automatic
@@ -61,31 +108,132 @@ func (s *Server) SetLastSweep(fn func() (refresher.SweepRecord, bool)) {
 	s.lastSweep = fn
 }
 
+// SetSigner makes the server attach a detached Ed25519 signature to every
+// interface response, and publish the verification keys at GET /api/keys.
+// retired are earlier public keys that stay published so signatures made
+// before a rotation remain verifiable.
+func (s *Server) SetSigner(signer *attest.Signer, retired ...ed25519.PublicKey) {
+	s.signer = signer
+	s.keys = nil
+	if signer == nil {
+		return
+	}
+	s.keys = append(s.keys, attest.NewKey(signer.PublicKey(), true))
+	for _, pub := range retired {
+		if key := attest.NewKey(pub, false); key.ID != s.keys[0].ID {
+			s.keys = append(s.keys, key)
+		}
+	}
+}
+
 // Routes returns the API's routes, to be mounted under /api.
 func (s *Server) Routes() chi.Router {
 	r := chi.NewRouter()
-	r.Use(compressResponses("application/json", "text/plain"))
+	r.Use(compressResponses(compressibleTypes...))
 
 	r.Get("/contracts", s.listContracts)
-	r.Post("/contracts", s.registerContract)
-	r.Post("/contracts:batch", s.batchRegisterContracts)
+	// POST /decode stays available in read-only mode: it answers with the
+	// decoded module and stores nothing, so it is a read with POST form.
+	r.Post("/decode", s.rateLimited(s.decodeWasm))
+	r.Post("/contracts", s.write(s.rateLimited(s.registerContract)))
+	r.Post("/contracts:batch", s.write(s.batchRegisterContracts))
+	r.Get("/wasm/{hash}.wasm", s.getWasmModule)
 	r.Get("/wasm/{hash}", s.getWasmSpec)
-	r.Post("/wasm/{hash}", s.catalogWasm)
+	r.Post("/wasm/{hash}", s.write(s.catalogWasm))
 	r.Get("/wasm/{hash}/contracts", s.listWasmContracts)
-	r.Get("/contracts/{id}", s.getContract)
-	r.Put("/contracts/{id}/source", s.updateContractSource)
-	r.Post("/contracts/{id}/refresh", s.refreshContract)
+	r.Get("/contracts/{id}", cacheable(s.getContract))
+	r.Patch("/contracts/{id}", s.write(s.renameContract))
+	r.Put("/contracts/{id}/source", s.write(s.updateContractSource))
+	r.Put("/contracts/{id}/tags", s.write(s.setContractTags))
+	r.Post("/contracts/{id}/verify", s.write(s.verifyPublisher))
+	r.Put("/contracts/{id}/deprecation", s.write(s.setContractDeprecation))
+	r.Delete("/contracts/{id}/deprecation", s.write(s.clearContractDeprecation))
+	r.Post("/contracts/{id}/refresh", s.write(s.rateLimited(s.refreshContract)))
 	r.Get("/contracts/{id}/versions", s.listVersions)
 	r.Get("/contracts/{id}/functions", s.listFunctions)
-	r.Get("/contracts/{id}/functions/{fn}", s.getFunction)
+	r.Get("/contracts/{id}/events", s.listEvents)
+	r.Get("/contracts/{id}/functions/{fn}", cacheable(s.getFunction))
 	r.Get("/contracts/{id}/functions/{fn}/schema.json", s.getFunctionSchema)
-	r.Get("/contracts/{id}/client.ts", s.getTypeScriptClient)
+	r.Get("/contracts/{id}/functions/{fn}/example.json", s.getFunctionExample)
+	r.Get("/contracts/{id}/client.ts", cacheable(s.getTypeScriptClient))
+	r.Get("/contracts/{id}/client.go", cacheable(s.getGoClient))
+	r.Get("/contracts/{id}/client.py", cacheable(s.getPythonClient))
+	r.Get("/keys", s.getKeys)
 	r.Get("/stats", s.getStats)
+	r.Get("/audit", s.readProtected(s.listAudit))
 	r.Get("/upgrades", s.listUpgrades)
+	r.Get("/upgrades/stream", s.streamUpgrades)
 	r.Get("/upgrades.atom", s.upgradesAtom)
 	r.Get("/openapi.json", serveOpenAPI)
+	r.Post("/subscriptions", s.write(s.subscribeContract))
+	r.Get("/subscriptions", s.listSubscriptions)
+	r.Delete("/subscriptions/{secret}", s.write(s.unsubscribeContract))
 
 	return r
+}
+
+// write chooses at mount time what a write route does: its real handler in
+// normal operation, or a 405 refusal in read-only mode. The routes stay
+// mounted either way, so a writer hitting a read-only mirror is told the
+// method is refused rather than sent a 404 that reads as an unknown
+// resource.
+func (s *Server) write(h http.HandlerFunc) http.HandlerFunc {
+	if s.readOnly {
+		return func(w http.ResponseWriter, r *http.Request) {
+			writeError(w, http.StatusMethodNotAllowed,
+				"this SoroVault is running read-only; write access is disabled")
+		}
+	}
+	if len(s.tokens) > 0 {
+		return s.requireBearer(h)
+	}
+	return h
+}
+
+// requireBearer serves the wrapped route only when the request presents
+// one of the configured tokens as `Authorization: Bearer <token>`.
+//
+// Malformed credentials and wrong tokens get different status codes — a
+// malformed header is a client mistake worth teaching, while a valid
+// header with the wrong secret is an access attempt and only ever earns
+// "unauthorized", which carries the presented secret nowhere.
+func (s *Server) requireBearer(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok {
+			writeError(w, http.StatusBadRequest,
+				"Authorization header must be Bearer authentication")
+			return
+		}
+		name, matched := s.tokenMatches(token)
+		if !matched {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="sorovault"`)
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next(w, r.WithContext(withTokenName(r.Context(), name)))
+	}
+}
+
+// tokenMatches compares a presented secret against every configured token
+// regardless of any match: the loop runs whole, so success is not told
+// apart from failure by how early it stopped. Every comparison is
+// constant time; lengths differ, subtleties and all, so timing leaks
+// nothing more than the response does.
+func (s *Server) tokenMatches(presented string) (string, bool) {
+	matches := 0
+	var matchedName string
+	for i, raw := range s.tokens {
+		fallback := "token-" + strconv.Itoa(i+1)
+		name, secret := parseTokenName(raw, fallback)
+		hit := subtle.ConstantTimeCompare([]byte(presented), []byte(secret)) |
+			subtle.ConstantTimeCompare([]byte(presented), []byte(raw))
+		if hit == 1 {
+			matchedName = name
+		}
+		matches |= hit
+	}
+	return matchedName, matches == 1
 }
 
 var commitHash = regexp.MustCompile(`^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
@@ -118,7 +266,59 @@ func (s *Server) getWasmSpec(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	if s.signer != nil {
+		body, err := json.Marshal(stored.Interface)
+		if err != nil {
+			s.fail(w, r, fmt.Errorf("api: encoding interface for wasm %s: %w", wasmHash, err))
+			return
+		}
+		s.attest(w, r, attest.Statement{
+			Network: stored.Network, WasmHash: stored.WasmHash, Interface: body,
+		})
+	}
 	writeJSON(w, http.StatusOK, stored)
+}
+
+// getWasmModule serves GET /api/wasm/{hash}.wasm: the uploaded module
+// itself, fetched from the configured network and verified against the hash
+// in the URL. Because the URL is content-addressed, the response is
+// immutable and safe to cache for as long as a client likes.
+//
+// The bytes are not stored by SoroVault — the chain remains the source of
+// truth — so ?network, when given, must name the network this instance is
+// pointed at. Serving another network's bytes under this hash would defeat
+// the verification the hash is meant to provide.
+func (s *Server) getWasmModule(w http.ResponseWriter, r *http.Request) {
+	wasmHash, err := parseWasmHash(chi.URLParam(r, "hash"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid wasm hash")
+		return
+	}
+
+	network, err := s.reg.Network(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if requested := strings.TrimSpace(r.URL.Query().Get("network")); requested != "" && stellar.NetworkName(requested) != network {
+		writeError(w, http.StatusBadRequest,
+			"this SoroVault fetches modules from the "+stellar.NetworkLogLabel(network)+" network")
+		return
+	}
+
+	module, err := s.reg.Wasm(r.Context(), wasmHash)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/wasm")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("Content-Length", strconv.Itoa(len(module)))
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(module); err != nil {
+		s.log.DebugContext(r.Context(), "writing wasm module", "wasm_hash", wasmHash, "error", err)
+	}
 }
 
 // listWasmContracts serves GET /api/wasm/{hash}/contracts.
@@ -181,6 +381,128 @@ func (s *Server) catalogWasm(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, result)
 }
 
+// maxDecodeBody caps an uploaded module at 512 KiB — four times the 128 KiB
+// the network allows as contract code, so any module that could ever run on
+// chain fits. It stays deliberately small because this is the only endpoint
+// that reads an arbitrary blob, and each concurrent upload is held in full:
+// until per-client rate limiting exists, the body limit is what bounds
+// memory under a flood of requests.
+const maxDecodeBody = 512 << 10
+
+// errDecodeTooLarge reports an upload beyond maxDecodeBody, so the handler
+// can answer 413 instead of the 400 every other malformed body earns.
+var errDecodeTooLarge = fmt.Errorf("request body exceeds the %d-byte limit", maxDecodeBody)
+
+// decodeWasm serves POST /api/decode: it decodes an uploaded WASM module
+// and returns its interface, without storing anything. The endpoint touches
+// neither the network nor the database, and reuses spec.XDRDecoder — the
+// same decoder every other path goes through, so its limits apply here
+// unchanged.
+//
+// The body is either the raw module, whatever the content type, or a
+// multipart/form-data upload whose first file part carries it. ?format=ts
+// answers with the TypeScript client for the interface instead of the ABI
+// JSON.
+func (s *Server) decodeWasm(w http.ResponseWriter, r *http.Request) {
+	format := r.URL.Query().Get("format")
+	if format != "" && format != "json" && format != "ts" {
+		writeError(w, http.StatusBadRequest, "format must be \"json\" or \"ts\"")
+		return
+	}
+
+	module, err := readWasmBody(r, maxDecodeBody)
+	switch {
+	case errors.Is(err, errDecodeTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	case err != nil:
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// Every decoder failure is a property of the upload — an unparseable
+	// module, a missing spec section, an entry stream that does not
+	// convert — never a server fault, so none of it becomes a 500.
+	var decoder spec.XDRDecoder
+	iface, err := decoder.Decode(module)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+
+	if format == "ts" {
+		// There is no contract ID or network yet — the module is not
+		// deployed — so only the hash, derived from the bytes at hand,
+		// identifies the interface version the client was built from.
+		// ?zod=1 asks for the same runtime schemas client.ts offers.
+		sum := sha256.Sum256(module)
+		source, err := codegen.TypeScript(iface, codegen.Source{
+			WasmHash: hex.EncodeToString(sum[:]),
+			WithZod:  r.URL.Query().Get("zod") != "",
+		})
+		if err != nil {
+			writeError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(source))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, iface)
+}
+
+// readWasmBody reads the uploaded module from r: a raw body, or the first
+// file part of a multipart/form-data upload. It rejects an empty body and
+// anything larger than limit, which is enforced as the bytes arrive, so an
+// oversized upload is never held in full.
+func readWasmBody(r *http.Request, limit int) ([]byte, error) {
+	var body io.Reader = r.Body
+
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err == nil && mediaType == "multipart/form-data" {
+		file, err := multipartWasmFile(r)
+		if err != nil {
+			return nil, err
+		}
+		body = file
+	}
+
+	module, err := io.ReadAll(io.LimitReader(body, int64(limit)+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading request body: %w", err)
+	}
+	if len(module) > limit {
+		return nil, errDecodeTooLarge
+	}
+	if len(module) == 0 {
+		return nil, errors.New("request body is empty")
+	}
+	return module, nil
+}
+
+// multipartWasmFile returns the first file part of a multipart upload — the
+// part a browser or curl calls a file. Plain fields are skipped, so a form
+// carrying no file is refused rather than decoded as if its field names
+// were a WASM module.
+func multipartWasmFile(r *http.Request) (io.Reader, error) {
+	mr, err := r.MultipartReader()
+	if err != nil {
+		return nil, fmt.Errorf("invalid multipart body: %w", err)
+	}
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("multipart body contains no file part")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid multipart body: %w", err)
+		}
+		if part.FileName() != "" {
+			return part, nil
+		}
+	}
+}
+
 func (s *Server) updateContractSource(w http.ResponseWriter, r *http.Request) {
 	var req sourceRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -208,6 +530,170 @@ func (s *Server) updateContractSource(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	s.recordAudit(r, store.AuditActionUpdateSource, network, contractID)
+	contract, err := s.reg.Store().GetContract(r.Context(), network, contractID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, contract)
+}
+
+func (s *Server) setContractTags(w http.ResponseWriter, r *http.Request) {
+	var req tagsRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Tags == nil {
+		writeError(w, http.StatusBadRequest, "tags is required")
+		return
+	}
+	network, err := s.network(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	contractID := chi.URLParam(r, "id")
+	if err := s.reg.Store().SetTags(r.Context(), network, contractID, req.Tags); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.recordAudit(r, store.AuditActionUpdateTags, network, contractID)
+	contract, err := s.reg.Store().GetContract(r.Context(), network, contractID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, contract)
+}
+
+// attest attaches a detached signature over the statement to the response.
+//
+// A signing failure leaves the response unsigned and logs it: the data is
+// still right, and a client that requires a signature will notice it is
+// missing and refuse the response, which is what the signature is for.
+func (s *Server) attest(w http.ResponseWriter, r *http.Request, st attest.Statement) {
+	if s.signer == nil {
+		return
+	}
+	sig, err := s.signer.Sign(st)
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "signing interface response failed")
+		return
+	}
+	w.Header().Set(attest.SignatureHeader, sig)
+	w.Header().Set(attest.KeyIDHeader, s.signer.KeyID())
+}
+
+// getKeys serves GET /api/keys: the public keys interface signatures verify
+// against. The list is empty when the registry does not sign.
+func (s *Server) getKeys(w http.ResponseWriter, _ *http.Request) {
+	keys := s.keys
+	if keys == nil {
+		keys = []attest.Key{}
+	}
+	writeJSON(w, http.StatusOK, keysResponse{Keys: keys})
+}
+
+// verifyPublisher serves POST /api/contracts/{id}/verify.
+//
+// The body is a claim signed by the account that deployed the contract; see
+// registry.VerifyPublisher for what makes one acceptable. Nothing else
+// authenticates the caller, because the signature is the authentication.
+func (s *Server) verifyPublisher(w http.ResponseWriter, r *http.Request) {
+	var req verifyRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Claim.ContractID != chi.URLParam(r, "id") {
+		writeError(w, http.StatusBadRequest, "claim.contract_id does not match the contract in the URL")
+		return
+	}
+
+	contract, err := s.reg.VerifyPublisher(r.Context(), registry.PublisherClaim{
+		Claim:     req.Claim,
+		Signer:    strings.TrimSpace(req.Signer),
+		Signature: strings.TrimSpace(req.Signature),
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.recordAudit(r, store.AuditActionVerifyPublisher, contract.Network, contract.ContractID)
+	writeJSON(w, http.StatusOK, contract)
+}
+
+// deprecationRequest is the body of PUT /contracts/{id}/deprecation. Both
+// fields are optional: a contract can be retired without a recorded
+// destination.
+type deprecationRequest struct {
+	Successor string `json:"successor,omitempty"`
+	Note      string `json:"note,omitempty"`
+}
+
+// setContractDeprecation serves PUT
+// /api/contracts/{id}/deprecation: mark a contract deprecated, with an
+// optional successor and note. It answers with the updated contract, the
+// same shape the source endpoint answers with.
+func (s *Server) setContractDeprecation(w http.ResponseWriter, r *http.Request) {
+	var req deprecationRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	network, err := s.network(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	contractID := chi.URLParam(r, "id")
+	successor := strings.TrimSpace(req.Successor)
+	if successor == contractID {
+		writeError(w, http.StatusBadRequest,
+			"the successor must be a contract other than the one being deprecated")
+		return
+	}
+	if successor != "" {
+		if _, err := s.reg.Store().GetContract(r.Context(), network, successor); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusBadRequest, "successor "+successor+" is not registered on "+network)
+				return
+			}
+			s.fail(w, r, err)
+			return
+		}
+	}
+	if err := s.reg.Store().SetDeprecation(r.Context(), network, contractID, successor,
+		strings.TrimSpace(req.Note)); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.recordAudit(r, store.AuditActionSetDeprecation, network, contractID)
+	contract, err := s.reg.Store().GetContract(r.Context(), network, contractID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, contract)
+}
+
+// clearContractDeprecation serves DELETE
+// /api/contracts/{id}/deprecation: lift the mark, restoring the contract
+// to active use.
+func (s *Server) clearContractDeprecation(w http.ResponseWriter, r *http.Request) {
+	network, err := s.network(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	contractID := chi.URLParam(r, "id")
+	if err := s.reg.Store().ClearDeprecation(r.Context(), network, contractID); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.recordAudit(r, store.AuditActionClearDeprecation, network, contractID)
 	contract, err := s.reg.Store().GetContract(r.Context(), network, contractID)
 	if err != nil {
 		s.fail(w, r, err)
@@ -247,10 +733,24 @@ func (s *Server) getTypeScriptClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var deprecation *codegen.Deprecation
+	if contract, err := s.reg.Store().GetContract(r.Context(), network, contractID); err == nil && contract.DeprecatedSince != nil {
+		// The client is generated from the interface, but the mark is
+		// on the contract: a generated file exported today should warn
+		// its importer about a migration that happened last week.
+		deprecation = &codegen.Deprecation{
+			Since:     contract.DeprecatedSince.UTC().Format(time.RFC3339),
+			Successor: contract.Successor,
+			Note:      contract.DeprecationNote,
+		}
+	}
+
 	source, err := codegen.TypeScript(stored.Interface, codegen.Source{
-		ContractID: stored.ContractID,
-		Network:    stored.Network,
-		WasmHash:   stored.WasmHash,
+		ContractID:  stored.ContractID,
+		Network:     stored.Network,
+		WasmHash:    stored.WasmHash,
+		Deprecation: deprecation,
+		WithZod:     boolParam(r.URL.Query().Get("zod")),
 	})
 	if err != nil {
 		// The interface decoded, but cannot be expressed as TypeScript —
@@ -261,16 +761,174 @@ func (s *Server) getTypeScriptClient(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if r.URL.Query().Get("download") != "" {
+	if boolParam(r.URL.Query().Get("download")) {
 		w.Header().Set("Content-Disposition", `attachment; filename="`+contractID+`.client.ts"`)
 	}
 	_, _ = w.Write([]byte(source)) //nolint:gosec // generated TypeScript, served as text/plain with nosniff
+}
+
+// getGoClient serves GET /api/contracts/{id}/client.go: a typed Go client
+// for the contract's current interface, or an older one with ?wasm_hash=.
+// ?pkg= names the generated package (default "contract"); ?download=1 asks
+// the browser to save it.
+func (s *Server) getGoClient(w http.ResponseWriter, r *http.Request) {
+	contractID := chi.URLParam(r, "id")
+
+	network, err := s.network(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+
+	wasmHash := strings.TrimSpace(r.URL.Query().Get("wasm_hash"))
+	stored, err := s.reg.Store().GetSpec(r.Context(), network, contractID, wasmHash)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+
+	source, err := codegen.Go(stored.Interface, codegen.Source{
+		ContractID: stored.ContractID,
+		Network:    stored.Network,
+		WasmHash:   stored.WasmHash,
+	}, strings.TrimSpace(r.URL.Query().Get("pkg")))
+	if err != nil {
+		// The interface decoded, but cannot be expressed as Go —
+		// a property of the contract, not a server fault.
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if boolParam(r.URL.Query().Get("download")) {
+		w.Header().Set("Content-Disposition", `attachment; filename="`+contractID+`.client.go"`)
+	}
+	_, _ = w.Write([]byte(source)) //nolint:gosec // generated Go, served as text/plain with nosniff
+}
+
+// getPythonClient serves GET /api/contracts/{id}/client.py: a typed Python
+// client for the contract's current interface, or an older one with
+// ?wasm_hash=. ?download=1 asks the browser to save it.
+func (s *Server) getPythonClient(w http.ResponseWriter, r *http.Request) {
+	contractID := chi.URLParam(r, "id")
+
+	network, err := s.network(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+
+	wasmHash := strings.TrimSpace(r.URL.Query().Get("wasm_hash"))
+	stored, err := s.reg.Store().GetSpec(r.Context(), network, contractID, wasmHash)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+
+	source, err := codegen.Python(stored.Interface, codegen.Source{
+		ContractID: stored.ContractID,
+		Network:    stored.Network,
+		WasmHash:   stored.WasmHash,
+	})
+	if err != nil {
+		// The interface decoded, but cannot be expressed as Python —
+		// a property of the contract, not a server fault.
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if boolParam(r.URL.Query().Get("download")) {
+		w.Header().Set("Content-Disposition", `attachment; filename="`+contractID+`.client.py"`)
+	}
+	_, _ = w.Write([]byte(source)) //nolint:gosec // generated Python, served as text/plain with nosniff
+}
+
+// cacheLifetime is how long a response pinned by ?wasm_hash= may be reused
+// without asking again. A year is the practical maximum for a public
+// resource; the version behind such a response cannot change, because the
+// hash is the SHA-256 of the module that produced it.
+const cacheLifetime = 31536000 // one year, in seconds
+
+// cacheable gives a handler's 200 responses an ETag and the Cache-Control
+// that matches how stable they are, and answers a matching If-None-Match
+// with 304 Not Modified and no body.
+//
+// The ETag is a hash of the encoded body rather than of the WASM hash alone,
+// because the body also carries what SoroVault itself contributes: the ABI
+// version it decoded with, the generator behind client.ts, and the source
+// fields a later edit can change. Hashing the body means every one of those
+// invalidates the cached copy on its own, with no version constant for a
+// future change to be forgotten.
+//
+// The stability comes from the request. ?wasm_hash= names a version, and a
+// version is immutable, so the answer may sit in a cache for a year. Without
+// it the response describes "current", which moves when the contract is
+// upgraded, so the client must revalidate: no-cache means the cached body is
+// never used without a round trip, but a 304 still spares the transfer.
+//
+// Anything that is not a 200 passes straight through. An error body names a
+// problem that may be gone on the next request, and must not be remembered.
+func cacheable(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		buffer := newResponseBuffer()
+		next(buffer, r)
+
+		if buffer.status != http.StatusOK {
+			buffer.writeTo(w)
+			return
+		}
+
+		sum := sha256.Sum256(buffer.body.Bytes())
+		etag := `"` + hex.EncodeToString(sum[:]) + `"`
+
+		cacheControl := "no-cache" // "current" moves; revalidate before use
+		if strings.TrimSpace(r.URL.Query().Get("wasm_hash")) != "" {
+			cacheControl = fmt.Sprintf("public, max-age=%d, immutable", cacheLifetime)
+		}
+
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cacheControl)
+
+		if etagMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+
+		buffer.writeTo(w)
+	}
+}
+
+// etagMatches reports whether an If-None-Match header names etag. The header
+// carries a comma-separated list, may wrap each tag in W/ for a weak
+// comparison, and may be * to match anything; If-None-Match compares
+// weakly, so a W/ prefix does not stop a match.
+func etagMatches(header, etag string) bool {
+	for _, candidate := range strings.Split(header, ",") {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "*" || strings.TrimPrefix(candidate, "W/") == etag {
+			return true
+		}
+	}
+	return false
 }
 
 // minCompressBytes is the size below which the extra encoding work and
 // headers cost more than they save. Health checks, small errors and tiny
 // listings stay plain.
 const minCompressBytes = 1024
+
+// compressibleTypes are the content types the API serves that gzip well:
+// JSON documents, generated clients as plain text, the Atom feed and the
+// function argument JSON Schemas.
+var compressibleTypes = []string{
+	"application/json",
+	"text/plain",
+	"application/atom+xml",
+	"application/schema+json",
+}
 
 // compressResponses gzips large responses of the listed content types when
 // the client accepts gzip.
@@ -289,7 +947,8 @@ func compressResponses(types ...string) func(http.Handler) http.Handler {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			if !acceptsGzip(r.Header.Get("Accept-Encoding")) ||
+				strings.HasSuffix(r.URL.Path, "/upgrades/stream") {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -347,6 +1006,8 @@ func newResponseBuffer() *responseBuffer {
 	return &responseBuffer{header: make(http.Header), status: http.StatusOK}
 }
 
+// Header returns the buffered header map that will be written to the real
+// response when writeTo is called.
 func (b *responseBuffer) Header() http.Header { return b.header }
 
 func (b *responseBuffer) WriteHeader(status int) {
@@ -357,6 +1018,7 @@ func (b *responseBuffer) WriteHeader(status int) {
 	b.status = status
 }
 
+// Write records p in the buffered response body, setting the status to 200 if needed.
 func (b *responseBuffer) Write(p []byte) (int, error) {
 	if !b.wroteHeader {
 		b.WriteHeader(http.StatusOK)
@@ -377,16 +1039,30 @@ func copyHeader(dst, src http.Header) {
 }
 
 // Middleware returns the stack the whole server runs behind: a request ID, a
-// panic guard, and a bound on how long any one request may take.
+// panic guard, and a bound on how long any one request may take. Each
+// observer is told about every finished request.
 //
 // There is deliberately no RealIP middleware: it trusts X-Forwarded-For from
 // any client, and nothing here needs the client address.
-func Middleware(log *slog.Logger) []func(http.Handler) http.Handler {
+func Middleware(log *slog.Logger, observers ...RequestObserver) []func(http.Handler) http.Handler {
 	return []func(http.Handler) http.Handler{
 		middleware.RequestID,
+		requestIDHeader,
 		middleware.Recoverer,
-		requestLogger(log),
+		requestLogger(log, observers...),
 	}
+}
+
+// requestIDHeader copies the request ID onto the response, so a client can
+// quote it when reporting a problem. The ID itself is assigned by
+// middleware.RequestID.
+func requestIDHeader(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id := middleware.GetReqID(r.Context()); id != "" {
+			w.Header().Set(middleware.RequestIDHeader, id)
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // getStats serves GET /api/stats.
@@ -402,6 +1078,7 @@ func (s *Server) getStats(w http.ResponseWriter, r *http.Request) {
 		Contracts:      stats.Contracts,
 		Versions:       stats.Versions,
 		LatestContract: stats.Latest,
+		ReadOnly:       s.readOnly,
 	}
 	if s.lastSweep != nil {
 		if record, ok := s.lastSweep(); ok {
@@ -443,18 +1120,33 @@ func (s *Server) listUpgrades(w http.ResponseWriter, r *http.Request) {
 }
 
 // listContracts serves GET /api/contracts.
+//
+// Paging is either by cursor or by the deprecated offset. A cursor names the
+// last row of the previous page, so rows added while a client pages through
+// the listing are seen exactly once — which is the property offsets lose.
 func (s *Server) listContracts(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+
+	cursor := q.Get("cursor")
+	offset := intParam(q.Get("offset"), 0)
+	if cursor != "" && offset != 0 {
+		writeError(w, http.StatusBadRequest,
+			"give a cursor or an offset, not both; offset is deprecated, so prefer the cursor")
+		return
+	}
 
 	filter := store.ListFilter{
 		Network: q.Get("network"),
 		Query:   q.Get("q"),
 		// The exact-name filters are repeatable, and every one of them has
 		// to match.
-		Functions: q["function"],
-		Types:     q["type"],
-		Limit:     intParam(q.Get("limit"), 0),
-		Offset:    intParam(q.Get("offset"), 0),
+		Functions:  q["function"],
+		Types:      q["type"],
+		Implements: q["implements"],
+		Tags:       q["tag"],
+		Limit:      intParam(q.Get("limit"), 0),
+		Offset:     offset,
+		Cursor:     cursor,
 	}
 	filter.Normalize()
 
@@ -469,13 +1161,15 @@ func (s *Server) listContracts(w http.ResponseWriter, r *http.Request) {
 		Total:     page.Total,
 		Limit:     filter.Limit,
 		Offset:    filter.Offset,
+		Next:      page.Next,
 	})
 }
 
 // getContract serves GET /api/contracts/{id}, returning the decoded ABI.
 //
 // The optional wasm_hash parameter selects a superseded version; without it
-// the contract's current interface is returned.
+// the contract's current interface is returned. ?download=1 asks the browser
+// to save the document under a name of its own rather than display it.
 func (s *Server) getContract(w http.ResponseWriter, r *http.Request) {
 	contractID := chi.URLParam(r, "id")
 
@@ -514,19 +1208,61 @@ func (s *Server) getContract(w http.ResponseWriter, r *http.Request) {
 		s.cache.add(key, cached)
 	}
 
+	// The header has to be set before the body is written.
+	if boolParam(r.URL.Query().Get("download")) {
+		w.Header().Set("Content-Disposition", `attachment; filename="`+ABIFilename(contractID, cacheHash)+`"`)
+	}
+
+	builtin := cacheHash == stellar.BuiltinSACIdentifier
+	responseHash := cacheHash
+	interfaceID := ""
+	if builtin {
+		responseHash = ""
+		interfaceID = stellar.BuiltinSACIdentifier
+	}
+	s.attest(w, r, attest.Statement{
+		Network: contract.Network, ContractID: contract.ContractID,
+		WasmHash: cacheHash, Interface: cached.body,
+	})
 	writeJSON(w, http.StatusOK, contractResponse{
 		ContractID:   contract.ContractID,
 		Network:      contract.Network,
-		WasmHash:     cacheHash,
+		WasmHash:     responseHash,
+		InterfaceID:  interfaceID,
+		Builtin:      builtin,
 		Name:         contract.Name,
+		Implements:   contract.Implements,
+		Tags:         contract.Tags,
 		SourceURL:    contract.SourceURL,
 		SourceCommit: contract.SourceCommit,
 		FirstSeen:    contract.FirstSeen.UTC(),
 		DecodedAt:    cached.decodedAt,
 		MissingSince: contract.MissingSince,
+		Origin:       originOf(*contract),
+		Verified:     verifiedOf(*contract),
 		Current:      cacheHash == contract.CurrentWasmHash,
 		Interface:    json.RawMessage(cached.body),
 	})
+}
+
+// ABIFilename names the file a downloaded interface is saved as: the contract
+// it belongs to, and the short form of the WASM hash it was decoded from, so
+// two versions of one contract do not collide.
+//
+// The browse page names the file the same way, so the two cannot disagree
+// about what a download will be called.
+func ABIFilename(contractID, wasmHash string) string {
+	return contractID + "." + shortHash(wasmHash) + ".abi.json"
+}
+
+// shortHash is the head of a WASM hash: enough to tell two versions of a
+// contract apart, short enough for a filename.
+func shortHash(hash string) string {
+	const n = 12
+	if len(hash) <= n {
+		return hash
+	}
+	return hash[:n]
 }
 
 // getFunction serves GET /api/contracts/{id}/functions/{fn}.
@@ -554,12 +1290,19 @@ func (s *Server) getFunction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	wasmHash, interfaceID := stored.WasmHash, ""
+	if stored.Interface.Builtin {
+		wasmHash = ""
+		interfaceID = stored.WasmHash
+	}
 	writeJSON(w, http.StatusOK, functionResponse{
-		ContractID: stored.ContractID,
-		Network:    stored.Network,
-		WasmHash:   stored.WasmHash,
-		Signature:  fn.Signature(),
-		Function:   fn,
+		ContractID:  stored.ContractID,
+		Network:     stored.Network,
+		WasmHash:    wasmHash,
+		InterfaceID: interfaceID,
+		Builtin:     stored.Interface.Builtin,
+		Signature:   fn.Signature(),
+		Function:    fn,
 	})
 }
 
@@ -609,6 +1352,52 @@ func (s *Server) getFunctionSchema(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(schema) //nolint:gosec // generated JSON Schema, served as application/schema+json
 }
 
+// getFunctionExample serves GET
+// /api/contracts/{id}/functions/{fn}/example.json: one example argument list
+// for the function.
+//
+// The document is the placeholder argument object the function's JSON Schema
+// validates, so a client can take it, fill in the fields it cares about and
+// send its first request. It is derived from the same stored interface the
+// schema is, which keeps the two from drifting apart.
+func (s *Server) getFunctionExample(w http.ResponseWriter, r *http.Request) {
+	contractID := chi.URLParam(r, "id")
+	fnName := chi.URLParam(r, "fn")
+
+	network, err := s.network(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+
+	wasmHash := strings.TrimSpace(r.URL.Query().Get("wasm_hash"))
+	stored, err := s.reg.Store().GetSpec(r.Context(), network, contractID, wasmHash)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+
+	fn, ok := stored.Interface.Function(fnName)
+	if !ok {
+		writeError(w, http.StatusNotFound,
+			"no function "+strconv.Quote(fnName)+" in contract "+contractID)
+		return
+	}
+
+	example, err := codegen.Example(stored.Interface, fn, codegen.Source{
+		ContractID: stored.ContractID,
+		Network:    stored.Network,
+		WasmHash:   stored.WasmHash,
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(example) //nolint:gosec // generated example, served as application/json
+}
+
 // listFunctions serves GET /api/contracts/{id}/functions.
 func (s *Server) listFunctions(w http.ResponseWriter, r *http.Request) {
 	contractID := chi.URLParam(r, "id")
@@ -634,11 +1423,68 @@ func (s *Server) listFunctions(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	wasmHash, interfaceID := stored.WasmHash, ""
+	if stored.Interface.Builtin {
+		wasmHash = ""
+		interfaceID = stored.WasmHash
+	}
 	writeJSON(w, http.StatusOK, functionListResponse{
-		ContractID: stored.ContractID,
-		Network:    stored.Network,
-		WasmHash:   stored.WasmHash,
-		Functions:  functions,
+		ContractID:  stored.ContractID,
+		Network:     stored.Network,
+		WasmHash:    wasmHash,
+		InterfaceID: interfaceID,
+		Builtin:     stored.Interface.Builtin,
+		Functions:   functions,
+	})
+}
+
+// listEvents serves GET /api/contracts/{id}/events: the event definitions a
+// contract declares, for the indexers that react to them.
+//
+// An indexer usually wants only the events and not the whole interface, which
+// is one large document. Each event is the definition the interface holds
+// itself — its name, topic names, parameters with their types and whether
+// each is a topic or data, and the data payload's packing — so values here
+// match the ones the interface document serves, `?wasm_hash=` selects a
+// superseded version the same way, and the shapes stay in step by
+// construction.
+func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
+	contractID := chi.URLParam(r, "id")
+
+	network, err := s.network(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+
+	wasmHash := strings.TrimSpace(r.URL.Query().Get("wasm_hash"))
+	stored, err := s.reg.Store().GetSpec(r.Context(), network, contractID, wasmHash)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+
+	events := stored.Interface.Events
+	if events == nil {
+		// A contract with no events still answers with an empty list,
+		// the way the interface document answers with [].
+		events = []model.Event{}
+	}
+
+	// A built-in interface has no WASM behind it, so its identifier is
+	// reported as interface_id, the way the function routes report it.
+	wasmHash, interfaceID := stored.WasmHash, ""
+	if stored.Interface.Builtin {
+		wasmHash = ""
+		interfaceID = stored.WasmHash
+	}
+	writeJSON(w, http.StatusOK, eventListResponse{
+		ContractID:  stored.ContractID,
+		Network:     stored.Network,
+		WasmHash:    wasmHash,
+		InterfaceID: interfaceID,
+		Builtin:     stored.Interface.Builtin,
+		Events:      events,
 	})
 }
 
@@ -678,18 +1524,62 @@ func (s *Server) registerContract(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "contract_id is required")
 		return
 	}
+	if len(req.Tags) > 0 {
+		if _, err := store.ValidateTags(req.Tags); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+	}
 
-	result, err := s.reg.Register(r.Context(), contractID)
+	result, err := s.reg.RegisterNamed(r.Context(), contractID, req.Name)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
+	if len(req.Tags) > 0 {
+		merged := append([]string{}, result.Contract.Tags...)
+		merged = append(merged, req.Tags...)
+		if err := s.reg.Store().SetTags(r.Context(), result.Contract.Network, contractID, merged); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		updated, err := s.reg.Store().GetContract(r.Context(), result.Contract.Network, contractID)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		result.Contract = *updated
+	}
+	s.recordAudit(r, store.AuditActionRegister, result.Contract.Network, result.Contract.ContractID)
+	s.publishUpgradeIfChanged(result)
 
 	status := http.StatusOK
 	if result.Created {
 		status = http.StatusCreated
 	}
 	writeJSON(w, status, result)
+}
+
+// renameContract serves PATCH /api/contracts/{id}: set a registered
+// contract's display name. It answers with the updated contract, the same
+// shape the source and deprecation endpoints answer with.
+func (s *Server) renameContract(w http.ResponseWriter, r *http.Request) {
+	var req renameRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Name == nil {
+		writeError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	contract, err := s.reg.Rename(r.Context(), chi.URLParam(r, "id"), *req.Name)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.recordAudit(r, store.AuditActionRename, contract.Network, contract.ContractID)
+	writeJSON(w, http.StatusOK, contract)
 }
 
 // batchRegisterContracts serves POST /api/contracts:batch.
@@ -763,6 +1653,8 @@ func (s *Server) registerOne(r *http.Request, contractID string) batchResult {
 			Error:      message,
 		}
 	}
+	s.recordAudit(r, store.AuditActionRegister, result.Contract.Network, result.Contract.ContractID)
+	s.publishUpgradeIfChanged(result)
 
 	status := batchStatusUnchanged
 	switch {
@@ -789,6 +1681,8 @@ func (s *Server) refreshContract(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	s.recordAudit(r, store.AuditActionRefresh, result.Contract.Network, result.Contract.ContractID)
+	s.publishUpgradeIfChanged(result)
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -799,6 +1693,102 @@ func (s *Server) network(r *http.Request) (string, error) {
 		return n, nil
 	}
 	return s.reg.Network(r.Context())
+}
+
+// subscribeRequest is the request body for creating a subscription.
+type subscribeRequest struct {
+	ContractIDs []string `json:"contract_ids"`
+	URL         string   `json:"url"`
+}
+
+// subscribeResponse is the response for subscription operations.
+type subscribeResponse struct {
+	ID        string `json:"id"`
+	Network   string `json:"network"`
+	Contracts int    `json:"contracts"`
+	Active    bool   `json:"active"`
+}
+
+// subscriptionListResponse is the response for listing subscriptions.
+type subscriptionListResponse struct {
+	Subscriptions []store.SubscriptionListItem `json:"subscriptions"`
+}
+
+// subscribeContract serves POST /api/subscriptions.
+// Registers a webhook URL for a set of contracts, returning a secret used
+// to sign deliveries.
+func (s *Server) subscribeContract(w http.ResponseWriter, r *http.Request) {
+	var req subscribeRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.ContractIDs = normalizeContractIDs(req.ContractIDs)
+	if err := validateSubscription(req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	net, err := s.network(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	secret, err := s.reg.Store().Subscribe(r.Context(), net, req.ContractIDs, req.URL)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, subscribeResponse{
+		ID:        secret,
+		Network:   net,
+		Contracts: len(req.ContractIDs),
+		Active:    true,
+	})
+}
+
+// listSubscriptions serves GET /api/subscriptions.
+// Lists all subscriptions.
+func (s *Server) listSubscriptions(w http.ResponseWriter, r *http.Request) {
+	items, err := s.reg.Store().ListSubscriptions(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	// A subscription's ID is the secret that signs its deliveries and
+	// deletes it, so a public listing must not reveal it.
+	for i := range items {
+		items[i].ID = ""
+	}
+
+	writeJSON(w, http.StatusOK, subscriptionListResponse{
+		Subscriptions: items,
+	})
+}
+
+// unsubscribeContract serves DELETE /api/subscriptions.
+// Removes a subscription by its secret.
+func (s *Server) unsubscribeContract(w http.ResponseWriter, r *http.Request) {
+	net, _ := s.network(r)
+	secret := chi.URLParam(r, "secret")
+	if secret == "" {
+		writeError(w, http.StatusBadRequest, "secret is required")
+		return
+	}
+
+	err := s.reg.Store().Unsubscribe(r.Context(), secret)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, subscribeResponse{
+		ID:        secret,
+		Network:   net,
+		Contracts: 0,
+		Active:    false,
+	})
 }
 
 // fail maps a domain error onto a status code and writes it.
@@ -822,6 +1812,11 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 // failure cannot leak a connection string or query text to a caller.
 func (s *Server) errorStatus(r *http.Request, err error) (int, string) {
 	switch {
+	case errors.Is(err, store.ErrMalformedCursor):
+		// A cursor is a client-typed string; an unreadable one is the
+		// caller's mistake, not the server's.
+		return http.StatusBadRequest, err.Error()
+
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, stellar.ErrContractNotFound), errors.Is(err, stellar.ErrWasmNotFound):
 		return http.StatusNotFound, err.Error()
 
@@ -840,15 +1835,23 @@ func (s *Server) errorStatus(r *http.Request, err error) (int, string) {
 	case errors.Is(err, registry.ErrNetworkMismatch):
 		return http.StatusServiceUnavailable, err.Error()
 
-	case errors.Is(err, registry.ErrBusy):
+	case errors.Is(err, registry.ErrBusy), errors.Is(err, refresher.ErrStreamFull):
 		return http.StatusServiceUnavailable, err.Error()
+
+	case errors.Is(err, registry.ErrInvalidClaim), errors.Is(err, registry.ErrInvalidName), errors.Is(err, store.ErrInvalidTag):
+		return http.StatusBadRequest, err.Error()
+
+	case errors.Is(err, registry.ErrNotDeployer):
+		return http.StatusForbidden, err.Error()
+
+	case errors.Is(err, registry.ErrStaleClaim), errors.Is(err, registry.ErrDeployerUnknown):
+		return http.StatusUnprocessableEntity, err.Error()
 
 	case isBadContractID(err), errors.Is(err, registry.ErrInvalidWasmHash):
 		return http.StatusBadRequest, err.Error()
 
 	default:
-		s.log.ErrorContext(r.Context(), "request failed",
-			"path", r.URL.Path, "method", r.Method, "error", err)
+		s.log.ErrorContext(r.Context(), "request failed")
 		return http.StatusInternalServerError, "internal error"
 	}
 }
@@ -891,4 +1894,44 @@ func retryAfterSeconds(d time.Duration) int {
 		seconds = 1
 	}
 	return seconds
+}
+
+// maxSubscriptionContracts bounds how many contracts one subscription covers.
+const maxSubscriptionContracts = 20
+
+// normalizeContractIDs trims each ID and drops duplicates while keeping the
+// first-seen order. An empty entry is kept so validation rejects it.
+func normalizeContractIDs(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// validateSubscription checks a subscription request before anything is
+// stored: at least one well-formed contract ID, and an absolute HTTP(S)
+// webhook URL.
+func validateSubscription(req subscribeRequest) error {
+	if len(req.ContractIDs) == 0 {
+		return errors.New("contract_ids must name at least one contract")
+	}
+	if len(req.ContractIDs) > maxSubscriptionContracts {
+		return fmt.Errorf("contract_ids may name at most %d contracts", maxSubscriptionContracts)
+	}
+	for _, id := range req.ContractIDs {
+		if err := stellar.ValidateContractID(id); err != nil {
+			return err
+		}
+	}
+	if err := refresher.ValidateWebhookURL(req.URL); err != nil {
+		return err
+	}
+	return nil
 }

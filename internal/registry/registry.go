@@ -24,16 +24,8 @@ import (
 	"github.com/soroworks/sorovault/internal/spec"
 	"github.com/soroworks/sorovault/internal/stellar"
 	"github.com/soroworks/sorovault/internal/store"
+	"github.com/soroworks/sorovault/internal/wasm"
 )
-
-const (
-	// DefaultMaxConcurrent is the registration concurrency limit when none is configured.
-	DefaultMaxConcurrent = 4
-	// DefaultAcquireTimeout is how long a registration waits for an available slot.
-	DefaultAcquireTimeout = 2 * time.Second
-)
-
-var ErrBusy = errors.New("registry: too many registrations in flight")
 
 // ErrNetworkMismatch reports that the RPC endpoint serves a different
 // network than the one configured. Continuing would file records under the
@@ -42,6 +34,31 @@ var ErrNetworkMismatch = errors.New("registry: RPC endpoint serves a different n
 
 // ErrInvalidWasmHash reports a hash that is not a 32-byte hexadecimal value.
 var ErrInvalidWasmHash = errors.New("registry: invalid wasm hash")
+
+// ErrBusy reports that the registry was already doing as much work as it is
+// allowed to, and the operation could not start within the wait window.
+//
+// It is not a failure of the contract or the network: the same request will
+// very likely succeed a moment later, which is why callers answer it with a
+// 503 and a Retry-After rather than a 500.
+var ErrBusy = errors.New("registry: too many registrations in flight")
+
+// How many registrations and refreshes run at once, and how long one waits
+// for a slot before it is refused.
+const (
+	// DefaultMaxConcurrent is the number of registrations and refreshes
+	// that run at once when the operator does not say otherwise.
+	//
+	// Each registration holds a WASM module in memory while it decodes, so
+	// this is what keeps peak memory finite: without it, as many clients as
+	// care to ask would download a module at the same time.
+	DefaultMaxConcurrent = 4
+
+	// DefaultAcquireTimeout is how long an operation waits for a slot
+	// before it is refused. Long enough to ride out a short burst, short
+	// enough that a client is not left waiting on a busy registry.
+	DefaultAcquireTimeout = 2 * time.Second
+)
 
 // Registry registers and refreshes contracts.
 type Registry struct {
@@ -52,6 +69,10 @@ type Registry struct {
 
 	// expectPassphrase, when set, must match what the endpoint reports.
 	expectPassphrase string
+	// peer, when set, is the URL of a peer SoroVault instance to mirror
+	// contracts from. When non-empty, the registry will periodically import
+	// contracts from the peer's API endpoint.
+	peer string
 
 	// sem bounds how many registrations and refreshes run at once, and
 	// acquireTimeout bounds how long one waits for a slot. The budget is
@@ -86,6 +107,9 @@ type Options struct {
 	// it is refused with ErrBusy. Values below one mean
 	// DefaultAcquireTimeout.
 	AcquireTimeout time.Duration
+	// Peer is the URL of a peer SoroVault instance to mirror contracts from.
+	// When set, the registry will import contracts from the peer's API.
+	Peer string
 }
 
 // New builds a Registry from its three collaborators.
@@ -108,6 +132,7 @@ func New(f stellar.Fetcher, d spec.Decoder, s store.Store, opts Options) *Regist
 		store:            s,
 		log:              log,
 		expectPassphrase: opts.ExpectPassphrase,
+		peer:             opts.Peer,
 		sem:              semaphore.NewWeighted(int64(maxConcurrent)),
 		acquireTimeout:   acquireTimeout,
 		maxConcurrent:    maxConcurrent,
@@ -129,8 +154,8 @@ type Result struct {
 	// Created is true when this call added a contract the registry had not
 	// seen before.
 	Created bool `json:"created"`
-	// Changed is true when the contract's WASM hash differed from what was
-	// stored, so a new interface version was recorded.
+	// Changed is true when the contract's interface version identifier differs
+	// from what was stored, so a new interface version was recorded.
 	Changed bool `json:"changed"`
 	// PreviousWasmHash is the hash the contract ran before, when this call
 	// changed it. It is empty when nothing changed.
@@ -179,6 +204,20 @@ func (r *Registry) Network(ctx context.Context) (string, error) {
 	return r.network, nil
 }
 
+// CheckNetwork asks the endpoint for its passphrase and verifies it against
+// the configured one, without using the cached network label.
+//
+// Readiness uses it so an endpoint that becomes unreachable after startup is
+// noticed; Network deliberately caches a successful answer forever, since a
+// resolved network does not change.
+func (r *Registry) CheckNetwork(ctx context.Context) error {
+	passphrase, err := r.fetcher.Network(ctx)
+	if err != nil {
+		return err
+	}
+	return CheckPassphrase(passphrase, r.expectPassphrase)
+}
+
 // CheckPassphrase reports whether the passphrase an endpoint reports is the
 // one the operator expects.
 //
@@ -225,7 +264,19 @@ func (r *Registry) release() {
 // contract is simply re-verified and its last_refreshed bumped, which makes
 // the operation idempotent and lets it double as an explicit refresh.
 func (r *Registry) Register(ctx context.Context, contractID string) (*Result, error) {
+	return r.RegisterNamed(ctx, contractID, "")
+}
+
+// RegisterNamed is Register with a display name for the contract.
+//
+// The name is normalised with NormalizeName. An empty name leaves whatever
+// name the contract already has; a non-empty one replaces it.
+func (r *Registry) RegisterNamed(ctx context.Context, contractID, name string) (*Result, error) {
 	if err := stellar.ValidateContractID(contractID); err != nil {
+		return nil, err
+	}
+	name, err := NormalizeName(name)
+	if err != nil {
 		return nil, err
 	}
 
@@ -253,18 +304,35 @@ func (r *Registry) Register(ctx context.Context, contractID string) (*Result, er
 		return nil, err
 	}
 
-	iface, err := r.decoder.Decode(contract.Wasm)
-	if err != nil {
-		return nil, fmt.Errorf("registry: decoding %s: %w", contractID, err)
+	var iface *model.Interface
+	if contract.Builtin {
+		iface = model.StellarAssetContractInterface()
+	} else {
+		iface, err = r.decoder.Decode(contract.Wasm)
+		if err != nil {
+			return nil, fmt.Errorf("registry: decoding %s: %w", contractID, err)
+		}
 	}
 
+	ledger, err := r.observedLedger(ctx)
+	if err != nil {
+		return nil, err
+	}
 	record := store.Contract{
 		ContractID:      contractID,
 		Network:         network,
 		CurrentWasmHash: contract.WasmHash,
+		Name:            name,
+		ObservedLedger:  ledger,
 	}
 	if err := r.store.Save(ctx, record, iface); err != nil {
 		return nil, err
+	}
+
+	// Provenance is looked up while the contract is being registered, since
+	// that is when its creation is most likely still in the RPC's history.
+	if existing == nil || existing.Creator == "" {
+		r.recordOrigin(ctx, contractID)
 	}
 
 	saved, err := r.store.GetContract(ctx, network, contractID)
@@ -285,7 +353,7 @@ func (r *Registry) Register(ctx context.Context, contractID string) (*Result, er
 	r.log.InfoContext(ctx, "registered contract",
 		"contract_id", contractID,
 		"network", network,
-		"wasm_hash", contract.WasmHash,
+		"interface_version", contract.WasmHash,
 		"created", result.Created,
 		"changed", result.Changed,
 		"functions", len(iface.Functions),
@@ -294,14 +362,59 @@ func (r *Registry) Register(ctx context.Context, contractID string) (*Result, er
 	return result, nil
 }
 
+// normalizeWasmHash validates a WASM hash and returns its lowercase form.
+func normalizeWasmHash(wasmHash string) (string, error) {
+	rawHash, err := hex.DecodeString(wasmHash)
+	if err != nil || len(rawHash) != sha256.Size {
+		return "", fmt.Errorf("%w: %q", ErrInvalidWasmHash, wasmHash)
+	}
+	return hex.EncodeToString(rawHash), nil
+}
+
+// fetchVerifiedWasm downloads the module a normalized hash names and proves
+// the bytes are what the hash promises.
+func (r *Registry) fetchVerifiedWasm(ctx context.Context, wasmHash string) ([]byte, error) {
+	module, err := r.fetcher.FetchWasm(ctx, wasmHash)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256(module)
+	if hex.EncodeToString(digest[:]) != wasmHash {
+		return nil, fmt.Errorf("registry: fetched wasm does not match hash %s", wasmHash)
+	}
+	return module, nil
+}
+
+// Wasm returns uploaded code by its SHA-256 hash.
+//
+// Modules are fetched from the configured network on demand rather than
+// stored: the registry keeps decoded interfaces, and the chain remains the
+// source of truth for the bytes. The bytes are verified against the hash
+// before they are returned, because callers use that hash as the URL and
+// must not be served content a hostile or corrupt RPC substituted.
+func (r *Registry) Wasm(ctx context.Context, wasmHash string) ([]byte, error) {
+	normalized, err := normalizeWasmHash(wasmHash)
+	if err != nil {
+		return nil, err
+	}
+	module, err := r.fetchVerifiedWasm(ctx, normalized)
+	if err != nil {
+		return nil, err
+	}
+	if len(module) > wasm.MaxModuleSize {
+		return nil, fmt.Errorf("%w: module is %d bytes, limit is %d",
+			wasm.ErrModuleTooLarge, len(module), wasm.MaxModuleSize)
+	}
+	return module, nil
+}
+
 // CatalogWasm decodes code uploaded to the network without requiring a
 // contract instance to reference it.
 func (r *Registry) CatalogWasm(ctx context.Context, wasmHash string) (*WasmResult, error) {
-	rawHash, err := hex.DecodeString(wasmHash)
-	if err != nil || len(rawHash) != sha256.Size {
-		return nil, fmt.Errorf("%w: %q", ErrInvalidWasmHash, wasmHash)
+	wasmHash, err := normalizeWasmHash(wasmHash)
+	if err != nil {
+		return nil, err
 	}
-	wasmHash = hex.EncodeToString(rawHash)
 
 	network, err := r.Network(ctx)
 	if err != nil {
@@ -316,16 +429,12 @@ func (r *Registry) CatalogWasm(ctx context.Context, wasmHash string) (*WasmResul
 		return nil, err
 	}
 
-	wasm, err := r.fetcher.FetchWasm(ctx, wasmHash)
+	module, err := r.fetchVerifiedWasm(ctx, wasmHash)
 	if err != nil {
 		return nil, err
 	}
-	digest := sha256.Sum256(wasm)
-	if hex.EncodeToString(digest[:]) != wasmHash {
-		return nil, fmt.Errorf("registry: fetched wasm does not match hash %s", wasmHash)
-	}
 
-	iface, err := r.decoder.Decode(wasm)
+	iface, err := r.decoder.Decode(module)
 	if err != nil {
 		return nil, fmt.Errorf("registry: decoding wasm %s: %w", wasmHash, err)
 	}
@@ -399,7 +508,7 @@ func (r *Registry) Refresh(ctx context.Context, contractID string) (*Result, err
 		}
 
 		r.log.DebugContext(ctx, "contract unchanged",
-			"contract_id", contractID, "network", network, "wasm_hash", currentHash)
+			"contract_id", contractID, "network", network, "interface_version", currentHash)
 
 		return &Result{Contract: *updated, Interface: stored.Interface}, nil
 	}
@@ -412,12 +521,22 @@ func (r *Registry) Refresh(ctx context.Context, contractID string) (*Result, err
 		return nil, err
 	}
 
-	iface, err := r.decoder.Decode(contract.Wasm)
-	if err != nil {
-		return nil, fmt.Errorf("registry: decoding %s: %w", contractID, err)
+	var iface *model.Interface
+	if contract.Builtin {
+		iface = model.StellarAssetContractInterface()
+	} else {
+		iface, err = r.decoder.Decode(contract.Wasm)
+		if err != nil {
+			return nil, fmt.Errorf("registry: decoding %s: %w", contractID, err)
+		}
 	}
 
+	ledger, err := r.observedLedger(ctx)
+	if err != nil {
+		return nil, err
+	}
 	record := *existing
+	record.ObservedLedger = ledger
 	record.CurrentWasmHash = contract.WasmHash
 	if err := r.store.Save(ctx, record, iface); err != nil {
 		return nil, err
@@ -431,8 +550,8 @@ func (r *Registry) Refresh(ctx context.Context, contractID string) (*Result, err
 	r.log.InfoContext(ctx, "contract upgraded",
 		"contract_id", contractID,
 		"network", network,
-		"from_wasm_hash", existing.CurrentWasmHash,
-		"to_wasm_hash", contract.WasmHash,
+		"from_interface_version", existing.CurrentWasmHash,
+		"to_interface_version", contract.WasmHash,
 	)
 
 	return &Result{
@@ -467,6 +586,32 @@ func (r *Registry) markMissing(ctx context.Context, network string, existing *st
 	return &Result{Contract: *updated, Missing: true}, nil
 }
 
+// observedLedger uses the RPC ledger clock when available. Test fetchers
+// without a ledger source retain null for compatibility.
+func (r *Registry) observedLedger(ctx context.Context) (*uint32, error) {
+	f, ok := r.fetcher.(interface {
+		LatestLedger(context.Context) (uint32, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	ledger, err := f.LatestLedger(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &ledger, nil
+}
+
 // Store exposes the underlying store for read-only queries the API and UI
 // serve directly, so they do not each need their own handle.
 func (r *Registry) Store() store.Store { return r.store }
+
+// parseHash checks that s is a lower-case hexadecimal SHA-256, the form the
+// registry stores hashes in.
+func parseHash(s string) ([]byte, error) {
+	raw, err := hex.DecodeString(s)
+	if err != nil || len(raw) != sha256.Size || hex.EncodeToString(raw) != s {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidWasmHash, s)
+	}
+	return raw, nil
+}

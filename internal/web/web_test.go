@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/soroworks/sorovault/internal/api"
 	"github.com/soroworks/sorovault/internal/model"
 	"github.com/soroworks/sorovault/internal/registry"
 	"github.com/soroworks/sorovault/internal/spec"
@@ -48,6 +49,46 @@ func newHarness(t *testing.T) *harness {
 
 	ui, err := web.NewServer(reg, log)
 	require.NoError(t, err)
+
+	r := chi.NewRouter()
+	r.Mount("/", ui.Routes())
+
+	srv := httptest.NewServer(r)
+	t.Cleanup(srv.Close)
+
+	return &harness{server: srv, fake: fake, reg: reg, store: memory}
+}
+
+// newReadOnlyHarness is newHarness with the UI's read-only mode on, set
+// before the routes mount, the way serve wires READ_ONLY.
+func newReadOnlyHarness(t *testing.T) *harness {
+	t.Helper()
+
+	return newHarnessWithConfigure(t, func(ui *web.Server) { ui.SetReadOnly(true) })
+}
+
+// newWriteAuthRequiredHarness is newHarness with the UI's token-required
+// mode on, set before the routes mount, the way serve wires API_TOKENS.
+func newWriteAuthRequiredHarness(t *testing.T) *harness {
+	t.Helper()
+
+	return newHarnessWithConfigure(t, func(ui *web.Server) { ui.SetWriteAuthRequired(true) })
+}
+
+// newHarnessWithConfigure builds the default harness with a tweak applied
+// to the UI server before its routes mount.
+func newHarnessWithConfigure(t *testing.T, configure func(*web.Server)) *harness {
+	t.Helper()
+
+	fake := stellartest.New()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	memory := store.NewMemory()
+	memory.SetClock(func() time.Time { return time.Unix(0, 0) })
+	reg := registry.New(fake, spec.XDRDecoder{}, memory, registry.Options{Logger: log})
+
+	ui, err := web.NewServer(reg, log)
+	require.NoError(t, err)
+	configure(ui)
 
 	r := chi.NewRouter()
 	r.Mount("/", ui.Routes())
@@ -130,6 +171,54 @@ func (h *harness) register(t *testing.T, id string) {
 // TestTemplatesParse is the guard that matters most for a template-driven
 // UI: NewServer parses everything up front, so a broken template is a
 // startup failure rather than a 500 in production.
+func TestSetPublicURL(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		input     string
+		wantURL   string
+		wantFiles int
+	}{
+		{"empty input", "", "", 0},
+		{"clean url without slash", "https://registry.example.test", "https://registry.example.test", 4},
+		{"url with trailing slash", "https://registry.example.test/", "https://registry.example.test", 4},
+		{"url with multiple trailing slashes", "https://registry.example.test///", "https://registry.example.test", 4},
+		{"url with path prefix", "https://example.com/vault", "https://example.com/vault", 4},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
+			reg := registry.New(stellartest.New(), spec.XDRDecoder{}, store.NewMemory(), registry.Options{Logger: log})
+			ui, err := web.NewServer(reg, log)
+			require.NoError(t, err)
+			ui.SetPublicURL(tt.input)
+
+			memory := reg.Store().(*store.Memory)
+			for i := 0; i < tt.wantFiles; i++ {
+				c := store.Contract{ContractID: fmt.Sprintf("C%d", i), Network: "testnet", CurrentWasmHash: fmt.Sprintf("hash-%d", i)}
+				require.NoError(t, memory.Save(context.Background(), c, &model.Interface{ABIVersion: model.ABIVersion}))
+			}
+
+			server := httptest.NewServer(ui.Routes())
+			defer server.Close()
+
+			if tt.input == "" {
+				resp, err := server.Client().Get(server.URL + "/sitemap.xml")
+				require.NoError(t, err)
+				defer func() { require.NoError(t, resp.Body.Close()) }()
+				assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+			} else {
+				resp, err := server.Client().Get(server.URL + "/sitemap.xml")
+				require.NoError(t, err)
+				defer func() { require.NoError(t, resp.Body.Close()) }()
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+			}
+		})
+	}
+}
+
 func TestTemplatesParse(t *testing.T) {
 	t.Parallel()
 
@@ -150,6 +239,96 @@ func TestIndexEmpty(t *testing.T) {
 	assert.Contains(t, resp.Header.Get("Content-Type"), "text/html")
 	assert.Contains(t, body, "No contracts registered yet")
 	assert.Contains(t, body, "sorovault add")
+}
+
+// TestReadOnlyHidesTheRegisterForm proves a read-only mirror offers no
+// registration surface: the form is gone from the index, and a form POST
+// aimed at the missing endpoint is told the method is refused rather than
+// sent a 404 that reads as an unknown resource.
+func TestReadOnlyHidesTheRegisterForm(t *testing.T) {
+	t.Parallel()
+
+	h := newReadOnlyHarness(t)
+
+	resp, body := h.get(t, "/")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, body, "No contracts registered yet",
+		"reads keep working in read-only mode")
+	assert.NotContains(t, body, "Register a contract")
+	assert.NotContains(t, body, `name="contract_id"`)
+
+	resp, body = h.postForm(t, "/contracts", url.Values{"contract_id": {idA}}, nil)
+	assert.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode)
+	assert.Contains(t, body, "read-only")
+}
+
+// TestWriteAuthHidesTheRegisterForm proves a token-gated registry offers
+// no working browser form: a plain HTML form cannot carry the secret a
+// write would need, so the form goes away and the POST route explains
+// what the form would have demanded.
+func TestWriteAuthHidesTheRegisterForm(t *testing.T) {
+	t.Parallel()
+
+	h := newWriteAuthRequiredHarness(t)
+
+	resp, body := h.get(t, "/")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.NotContains(t, body, `name="contract_id"`)
+	assert.Contains(t, body, "API token")
+
+	resp, body = h.postForm(t, "/contracts", url.Values{"contract_id": {idA}}, nil)
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	assert.Contains(t, body, "API token")
+}
+
+// TestSetWriteAuthRequiredEdgeCases covers table-driven edge cases for SetWriteAuthRequired
+// and its resulting form behavior and write refusals with various inputs.
+func TestSetWriteAuthRequiredEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		authRequired bool
+		contractID   string
+		wantStatus   int
+		wantSubstr   string
+	}{
+		{
+			name:         "auth required with empty contract id",
+			authRequired: true,
+			contractID:   "",
+			wantStatus:   http.StatusUnauthorized,
+			wantSubstr:   "API token",
+		},
+		{
+			name:         "auth required with boundary invalid contract id",
+			authRequired: true,
+			contractID:   "SHORT",
+			wantStatus:   http.StatusUnauthorized,
+			wantSubstr:   "API token",
+		},
+		{
+			name:         "auth disabled with valid contract id rejects missing origin csrf",
+			authRequired: false,
+			contractID:   idA,
+			wantStatus:   http.StatusForbidden,
+			wantSubstr:   "must be submitted from SoroVault",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarnessWithConfigure(t, func(ui *web.Server) {
+				ui.SetWriteAuthRequired(tt.authRequired)
+			})
+
+			resp, body := h.postForm(t, "/contracts", url.Values{"contract_id": {tt.contractID}}, nil)
+			assert.Equal(t, tt.wantStatus, resp.StatusCode)
+			if tt.wantSubstr != "" {
+				assert.Contains(t, body, tt.wantSubstr)
+			}
+		})
+	}
 }
 
 // TestIndexListsContracts proves a contract that has gone missing is
@@ -179,12 +358,74 @@ func TestIndexListsContracts(t *testing.T) {
 
 	h := newHarness(t)
 	h.register(t, idA)
+	require.NoError(t, h.store.UpdateName(context.Background(), "testnet", idA, "Example Token"))
 
 	resp, body := h.get(t, "/")
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Contains(t, body, idA)
+	assert.Contains(t, body, "Example Token")
 	assert.Contains(t, body, "1 contract")
 	assert.Contains(t, body, `id="contract-rows"`)
+}
+
+// TestIndexShowsContractNames proves a named contract's name appears in
+// the listing — escaped, since an operator-set name is still free text —
+// and that searching for it finds the contract.
+func TestIndexShowsContractNames(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.register(t, idA)
+	h.register(t, idB)
+	_, err := h.reg.Rename(context.Background(), idA, "Example <b>Token</b>")
+	require.NoError(t, err)
+
+	resp, body := h.get(t, "/")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, body, `<div class="name">Example &lt;b&gt;Token&lt;/b&gt;</div>`)
+	assert.Equal(t, 1, strings.Count(body, `<div class="name">`),
+		"an unnamed contract renders no name")
+
+	resp, body = h.get(t, "/?q=example")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, body, idA)
+	assert.NotContains(t, body, idB)
+}
+
+func TestStatsEmpty(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	resp, body := h.get(t, "/stats")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, resp.Header.Get("Content-Type"), "text/html")
+	assert.Contains(t, body, "Registry statistics")
+	assert.Contains(t, body, "No contracts registered yet")
+	assert.Contains(t, body, "Most common functions")
+	assert.Contains(t, body, "Most common types")
+	assert.Contains(t, body, "Recent registrations")
+}
+
+func TestStatsShowsTotalsAndRegistrations(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.register(t, idA)
+	h.register(t, idB)
+
+	resp, body := h.get(t, "/stats")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, body, `scope="row"`,
+		"the stats tables use row headers for screen readers")
+	assert.Contains(t, body, "testnet")
+	assert.Contains(t, body, "WASM versions")
+	assert.Contains(t, body, "vote",
+		"functions from the current interfaces are counted")
+	assert.Contains(t, body, "Proposal",
+		"user-defined types from the current interfaces are counted")
+	assert.Contains(t, body, idA)
+	assert.Contains(t, body, idB)
 }
 
 func TestIndexNetworkSelectorFiltersResults(t *testing.T) {
@@ -330,6 +571,33 @@ func TestContractPage(t *testing.T) {
 	assert.Contains(t, body, "0123456789abcdef0123456789abcdef01234567")
 	assert.Contains(t, body, "current")
 	assert.Contains(t, body, "/api/contracts/"+idA+"/client.ts?", "the typed client should be linked")
+}
+
+// TestContractPageOffersTheABIDownload proves the page links to the
+// interface as a file, and not only to the document the browser renders.
+func TestContractPageOffersTheABIDownload(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.register(t, idA)
+
+	const hash = "c618dae264864ccf446a3c7db27da80c7c83e840131242cc2fe9cd32a2a20781"
+
+	resp, body := h.get(t, "/contracts/"+idA)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	assert.Contains(t, body,
+		`href="/api/contracts/`+idA+`?network=testnet&amp;wasm_hash=`+hash+`&amp;download=1"`,
+		"the page should link to the interface as a download")
+
+	// The name is spelled out here rather than built from the API's own
+	// helper: the .abi.json suffix is what the file is promised to be, and
+	// a test that reuses the implementation cannot notice it changing.
+	const want = idA + ".c618dae26486.abi.json"
+	assert.Equal(t, want, api.ABIFilename(idA, hash),
+		"a downloaded interface must be named <contract>.<short-hash>.abi.json")
+	assert.Contains(t, body, want,
+		"the link should say what the downloaded file will be called")
 }
 
 // TestContractPageEscapesOutput guards against a contract's own strings
@@ -706,4 +974,81 @@ func TestHtmxInjectsNoInlineStyle(t *testing.T) {
 	_, body := h.get(t, "/")
 	assert.Contains(t, body, `name="htmx-config"`)
 	assert.Contains(t, body, "includeIndicatorStyles")
+}
+
+func TestContractPageShowsDeployerAndVerification(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	h := newHarness(t)
+	h.register(t, idA)
+
+	t.Run("an unknown deployer is labelled unknown", func(t *testing.T) {
+		_, body := h.get(t, "/contracts/"+idA)
+		assert.Contains(t, body, "<dt>Deployer</dt>")
+		assert.Contains(t, body, `<dd class="dim"`)
+		assert.Contains(t, body, ">Unknown</dd>")
+		assert.NotContains(t, body, "Verified")
+	})
+
+	require.NoError(t, h.store.SetOrigin(ctx, "testnet", idA, "GCREATOR", 4242))
+
+	t.Run("a known deployer is shown with its ledger", func(t *testing.T) {
+		_, body := h.get(t, "/contracts/"+idA)
+		assert.Contains(t, body, "GCREATOR")
+		assert.Contains(t, body, "in ledger 4242")
+		assert.NotContains(t, body, ">Unknown</dd>")
+		assert.NotContains(t, body, "<dt>Publisher</dt>")
+	})
+
+	current, err := h.store.GetContract(ctx, "testnet", idA)
+	require.NoError(t, err)
+	require.NoError(t, h.store.SetVerified(ctx, "testnet", idA, "Voting", "https://github.com/example/vote", "",
+		store.Verification{Publisher: "GCREATOR", VerifiedAt: time.Date(2026, 8, 7, 0, 0, 0, 0, time.UTC), WasmHash: current.CurrentWasmHash}))
+
+	t.Run("a verified publisher is badged on the page and in the list", func(t *testing.T) {
+		_, body := h.get(t, "/contracts/"+idA)
+		assert.Contains(t, body, `<span class="badge verified"`)
+		assert.Contains(t, body, "2026-08-07")
+		assert.NotContains(t, body, "for an earlier version")
+
+		_, list := h.get(t, "/")
+		assert.Contains(t, list, `<span class="badge verified"`)
+	})
+
+	t.Run("a verification for an older version says so", func(t *testing.T) {
+		require.NoError(t, h.store.SetVerified(ctx, "testnet", idA, "Voting", "https://github.com/example/vote", "",
+			store.Verification{Publisher: "GCREATOR", VerifiedAt: time.Now(), WasmHash: "0ld"}))
+		_, body := h.get(t, "/contracts/"+idA)
+		assert.Contains(t, body, "for an earlier version")
+	})
+}
+
+func TestTagsDisplayAndFilterInBrowseUI(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	h := newHarness(t)
+	h.register(t, idA)
+	h.register(t, idB)
+	require.NoError(t, h.store.SetTags(ctx, "testnet", idA, []string{"governance", "zk"}))
+
+	// Index shows tag badges linking to /?tag=...
+	_, body := h.get(t, "/")
+	assert.Contains(t, body, `href="/?tag=governance">governance</a>`)
+	assert.Contains(t, body, `href="/?tag=zk">zk</a>`)
+
+	// Contract detail page shows tags linking to /?tag=...
+	_, detail := h.get(t, "/contracts/"+idA)
+	assert.Contains(t, detail, "<dt>Tags</dt>")
+	assert.Contains(t, detail, `href="/?tag=governance">governance</a>`)
+
+	// Filtering by tag on / and /partials/contracts shows only matching contracts.
+	_, filtered := h.get(t, "/?tag=governance")
+	assert.Contains(t, filtered, idA)
+	assert.NotContains(t, filtered, idB)
+
+	_, partial := h.get(t, "/partials/contracts?tag=governance")
+	assert.Contains(t, partial, idA)
+	assert.NotContains(t, partial, idB)
 }

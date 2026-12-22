@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/soroworks/sorovault/internal/attest"
 	"github.com/soroworks/sorovault/internal/model"
 	"github.com/soroworks/sorovault/internal/refresher"
 	"github.com/soroworks/sorovault/internal/store"
@@ -44,6 +46,15 @@ const (
 
 type registerRequest struct {
 	ContractID string `json:"contract_id"`
+	// Name is an optional display name. Empty keeps the contract's
+	// existing name.
+	Name string   `json:"name,omitempty"`
+	Tags []string `json:"tags,omitempty"`
+}
+
+// renameRequest is the body of PATCH /api/contracts/{id}.
+type renameRequest struct {
+	Name *string `json:"name"`
 }
 
 type batchRegisterRequest struct {
@@ -81,23 +92,40 @@ type sourceRequest struct {
 	SourceCommit string `json:"source_commit,omitempty"`
 }
 
+type tagsRequest struct {
+	Tags []string `json:"tags"`
+}
+
 type listResponse struct {
 	Contracts []store.Contract `json:"contracts"`
 	Total     int              `json:"total"`
 	Limit     int              `json:"limit"`
 	Offset    int              `json:"offset"`
+	// Next is the cursor of the following page. Empty means the listing
+	// reached its end on this page.
+	Next string `json:"next,omitempty"`
 }
 
 type contractResponse struct {
 	ContractID   string     `json:"contract_id"`
 	Network      string     `json:"network"`
-	WasmHash     string     `json:"wasm_hash"`
+	WasmHash     string     `json:"wasm_hash,omitempty"`
+	InterfaceID  string     `json:"interface_id,omitempty"`
+	Builtin      bool       `json:"builtin,omitempty"`
 	Name         string     `json:"name,omitempty"`
+	Implements   []string   `json:"implements"`
+	Tags         []string   `json:"tags,omitempty"`
 	SourceURL    string     `json:"source_url,omitempty"`
 	SourceCommit string     `json:"source_commit,omitempty"`
 	FirstSeen    time.Time  `json:"first_seen"`
 	DecodedAt    time.Time  `json:"decoded_at"`
 	MissingSince *time.Time `json:"missing_since,omitempty"`
+
+	// Origin says who created the contract. It is always present; Known is
+	// false when the registry could not determine it.
+	Origin originResponse `json:"origin"`
+	// Verified is present once the contract's publisher has been verified.
+	Verified *verifiedResponse `json:"verified,omitempty"`
 
 	// Current is false when an older version was requested explicitly.
 	Current bool `json:"current"`
@@ -106,9 +134,11 @@ type contractResponse struct {
 }
 
 type functionResponse struct {
-	ContractID string `json:"contract_id"`
-	Network    string `json:"network"`
-	WasmHash   string `json:"wasm_hash"`
+	ContractID  string `json:"contract_id"`
+	Network     string `json:"network"`
+	WasmHash    string `json:"wasm_hash,omitempty"`
+	InterfaceID string `json:"interface_id,omitempty"`
+	Builtin     bool   `json:"builtin,omitempty"`
 
 	// Signature is the function rendered as a one-line Rust-like
 	// declaration, for display and logging.
@@ -118,15 +148,26 @@ type functionResponse struct {
 }
 
 type functionListResponse struct {
-	ContractID string            `json:"contract_id"`
-	Network    string            `json:"network"`
-	WasmHash   string            `json:"wasm_hash"`
-	Functions  []functionSummary `json:"functions"`
+	ContractID  string            `json:"contract_id"`
+	Network     string            `json:"network"`
+	WasmHash    string            `json:"wasm_hash,omitempty"`
+	InterfaceID string            `json:"interface_id,omitempty"`
+	Builtin     bool              `json:"builtin,omitempty"`
+	Functions   []functionSummary `json:"functions"`
 }
 
 type functionSummary struct {
 	Name      string `json:"name"`
 	Signature string `json:"signature"`
+}
+
+type eventListResponse struct {
+	ContractID  string        `json:"contract_id"`
+	Network     string        `json:"network"`
+	WasmHash    string        `json:"wasm_hash,omitempty"`
+	InterfaceID string        `json:"interface_id,omitempty"`
+	Builtin     bool          `json:"builtin,omitempty"`
+	Events      []model.Event `json:"events"`
 }
 
 type versionsResponse struct {
@@ -154,6 +195,8 @@ type statsResponse struct {
 	Versions       int                    `json:"versions"`
 	LatestContract *store.Contract        `json:"latest_contract,omitempty"`
 	LastRefresh    *refresher.SweepRecord `json:"last_refresh,omitempty"`
+	// ReadOnly is true when this server refuses writes.
+	ReadOnly bool `json:"read_only"`
 }
 
 type upgradeListResponse struct {
@@ -161,6 +204,13 @@ type upgradeListResponse struct {
 	Total    int             `json:"total"`
 	Limit    int             `json:"limit"`
 	Offset   int             `json:"offset"`
+}
+
+type auditListResponse struct {
+	Entries []store.AuditEntry `json:"entries"`
+	Total   int                `json:"total"`
+	Limit   int                `json:"limit"`
+	Offset  int                `json:"offset"`
 }
 
 type errorResponse struct {
@@ -205,23 +255,63 @@ func decodeJSON(r *http.Request, v any) error {
 	return nil
 }
 
+// RequestObserver is told about every request the server finishes, which
+// is how serve feeds its HTTP metrics. Implementations must be safe for
+// concurrent use and must not block.
+type RequestObserver interface {
+	// ObserveRequest records one request: its method, the route pattern
+	// it matched (never the raw path, so no identifier is recorded and the
+	// set of values stays bounded), the status written and how long it
+	// took.
+	ObserveRequest(method, route string, status int, duration time.Duration)
+}
+
+// unmatchedRoute is the route a request is observed under when no route
+// matched it. The raw path would make every mistyped URL a new series.
+const unmatchedRoute = "unmatched"
+
 // requestLogger logs one line per request at debug level, and promotes
 // server errors to error level so failures are visible at default settings.
-func requestLogger(log *slog.Logger) func(http.Handler) http.Handler {
+// Every observer is told about the request too.
+func requestLogger(log *slog.Logger, observers ...RequestObserver) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 			start := time.Now()
+			// returned stays false when the handler panics; the deferred
+			// func then runs while the panic unwinds to the recoverer.
+			returned := false
 
 			defer func() {
+				if len(observers) > 0 {
+					route := chi.RouteContext(r.Context()).RoutePattern()
+					if route == "" {
+						route = unmatchedRoute
+					}
+					status := ww.Status()
+					switch {
+					case status == 0 && !returned:
+						// A panic the recoverer will answer with a 500.
+						status = http.StatusInternalServerError
+					case status == 0:
+						// Nothing was written; net/http answers 200.
+						status = http.StatusOK
+					}
+					elapsed := time.Since(start)
+					for _, o := range observers {
+						o.ObserveRequest(r.Method, route, status, elapsed)
+					}
+				}
+
 				attrs := []any{
 					"method", r.Method,
-					"path", r.URL.Path,
+					"route", routePattern(r),
 					"status", ww.Status(),
 					"bytes", ww.BytesWritten(),
 					"duration", time.Since(start),
 					"request_id", middleware.GetReqID(r.Context()),
 				}
+
 				if ww.Status() >= http.StatusInternalServerError {
 					log.ErrorContext(r.Context(), "request", attrs...)
 					return
@@ -230,6 +320,76 @@ func requestLogger(log *slog.Logger) func(http.Handler) http.Handler {
 			}()
 
 			next.ServeHTTP(ww, r)
+			returned = true
 		})
 	}
+}
+
+// routePattern is the route a request matched, as the router wrote it —
+// /api/contracts/{id} — rather than the raw path.
+//
+// The raw path of a registration is a contract ID, which makes every line
+// about a different contract: a log line would name a specific registration
+// instead of the endpoint that served it, and the request log would grow
+// without bound. The route pattern names the endpoint, so lines stay
+// countable and no identifier is recorded.
+//
+// chi only fills the pattern in once routing has run, so this is read after
+// next.ServeHTTP. When nothing matched at all — the request never reached a
+// router — the pattern is empty and the raw path is all there is to say.
+// chi still reports the mount pattern for a path under /api that matched no
+// route, which keeps even those lines free of identifiers.
+func routePattern(r *http.Request) string {
+	if pattern := chi.RouteContext(r.Context()).RoutePattern(); pattern != "" {
+		return pattern
+	}
+	return r.URL.Path
+}
+
+// originResponse is a contract's provenance, labelled so a client cannot
+// mistake "not determined" for an empty creator.
+type originResponse struct {
+	Known         bool   `json:"known"`
+	Creator       string `json:"creator,omitempty"`
+	CreatedLedger uint32 `json:"created_ledger,omitempty"`
+}
+
+func originOf(c store.Contract) originResponse {
+	if c.Creator == "" {
+		return originResponse{}
+	}
+	return originResponse{Known: true, Creator: c.Creator, CreatedLedger: c.CreatedLedger}
+}
+
+// verifiedResponse says who vouched for a contract, and for which version.
+type verifiedResponse struct {
+	Publisher  string    `json:"publisher"`
+	VerifiedAt time.Time `json:"verified_at"`
+	WasmHash   string    `json:"wasm_hash"`
+	// Current is false when the contract has been upgraded since the claim
+	// was made, so the publisher vouched for an earlier version.
+	Current bool `json:"current"`
+}
+
+func verifiedOf(c store.Contract) *verifiedResponse {
+	if !c.Verified() {
+		return nil
+	}
+	return &verifiedResponse{
+		Publisher:  c.VerifiedBy,
+		VerifiedAt: c.VerifiedAt.UTC(),
+		WasmHash:   c.VerifiedWasmHash,
+		Current:    c.VerifiedWasmHash == c.CurrentWasmHash,
+	}
+}
+
+// verifyRequest is the body of POST /api/contracts/{id}/verify.
+type verifyRequest struct {
+	Claim     attest.Claim `json:"claim"`
+	Signer    string       `json:"signer"`
+	Signature string       `json:"signature"`
+}
+
+type keysResponse struct {
+	Keys []attest.Key `json:"keys"`
 }

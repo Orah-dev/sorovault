@@ -1,6 +1,7 @@
 package wasm_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -70,6 +71,46 @@ func TestCustomSection(t *testing.T) {
 			got, err := wasm.CustomSection(tt.module, tt.section)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	// Table-driven edge cases for CustomSection (empty input, boundary values, invalid input)
+	EdgeTests := []struct {
+		name    string
+		module  []byte
+		section string
+		wantErr bool
+	}{
+		{
+			name:    "empty module input",
+			module:  nil,
+			section: wasm.SectionContractSpec,
+			wantErr: true,
+		},
+		{
+			name:    "boundary value header only",
+			module:  []byte{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00},
+			section: wasm.SectionContractSpec,
+			wantErr: true,
+		},
+		{
+			name:    "invalid section size boundary",
+			module:  append(wasmtest.Module(), 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x07),
+			section: wasm.SectionContractSpec,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range EdgeTests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := wasm.CustomSection(tt.module, tt.section)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
 		})
 	}
 }
@@ -194,6 +235,55 @@ func TestCustomSectionNames(t *testing.T) {
 	}, names)
 }
 
+// TestCustomSectionNamesEdgeCases covers boundary inputs for
+// CustomSectionNames: a module with no custom sections at all, a module
+// containing only non-custom sections, and inputs that are too large.
+func TestCustomSectionNamesEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		module  []byte
+		want    []string
+		wantErr bool
+	}{
+		{
+			// A valid WASM header with no sections at all: the loop never
+			// executes and the function returns nil (no names), no error.
+			name:   "header only, no sections",
+			module: []byte{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00},
+			want:   nil,
+		},
+		{
+			// A module whose only section is non-custom (type section id=1):
+			// the section is walked but its name is never collected.
+			name:   "only non-custom sections returns nil names",
+			module: wasmtest.ModuleWithNonCustom(1, []byte{0x00}),
+			want:   nil,
+		},
+		{
+			// A module larger than MaxModuleSize must be rejected.
+			name:    "oversized module returns ErrModuleTooLarge",
+			module:  make([]byte, wasm.MaxModuleSize+1),
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			names, err := wasm.CustomSectionNames(tt.module)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, wasm.ErrModuleTooLarge)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, names)
+		})
+	}
+}
+
 // TestCustomSectionAliases documents that the returned slice points into the
 // caller's buffer, so callers who intend to retain it must copy.
 func TestCustomSectionAliases(t *testing.T) {
@@ -207,4 +297,23 @@ func TestCustomSectionAliases(t *testing.T) {
 
 	got[0] = 'z'
 	assert.Contains(t, string(module), "zbc")
+}
+
+func ExampleCustomSectionNames() {
+	module := wasmtest.Module(
+		wasmtest.Section{Name: wasm.SectionContractSpec, Body: []byte("spec")},
+		wasmtest.Section{Name: wasm.SectionContractMeta, Body: []byte("meta")},
+	)
+
+	names, err := wasm.CustomSectionNames(module)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	for _, name := range names {
+		fmt.Println(name)
+	}
+	// Output:
+	// contractspecv0
+	// contractmetav0
 }

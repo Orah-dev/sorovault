@@ -1,7 +1,8 @@
-# SoroVault
+#SoroVault
 
 [![CI](https://github.com/soroworks/sorovault/actions/workflows/ci.yml/badge.svg)](https://github.com/soroworks/sorovault/actions/workflows/ci.yml)
 [![Security](https://github.com/soroworks/sorovault/actions/workflows/security.yml/badge.svg)](https://github.com/soroworks/sorovault/actions/workflows/security.yml)
+[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/soroworks/sorovault/badge)](https://api.securityscorecards.dev/projects/github.com/soroworks/sorovault)
 [![Release](https://img.shields.io/github/v/release/soroworks/sorovault)](https://github.com/soroworks/sorovault/releases/latest)
 [![Go](https://img.shields.io/github/go-mod/go-version/soroworks/sorovault)](go.mod)
 [![License](https://img.shields.io/github/license/soroworks/sorovault)](LICENSE)
@@ -17,7 +18,7 @@ for where contributions are most welcome.
 
 ---
 
-## Why
+# # Why
 
 A deployed Soroban contract is a black box unless you have its interface.
 
@@ -42,7 +43,7 @@ $ curl -s localhost:8080/api/contracts/CDZZ…4PAN | jq '.interface.functions[].
 It is the discovery layer for contract interfaces, and the natural companion to
 a deployer (SoroForge) and a simulator (SoroProbe).
 
-## What it does
+##What it does
 
 - **Register** a contract by ID — fetch its WASM, decode the interface, store it
 - **Search** the registry by contract ID or name
@@ -69,6 +70,13 @@ rather than recalled. Verified **2026-08-07**:
 | soroban-sdk (test fixture) | 25.3.0 | the contract in `internal/spec/testdata` |
 | [SEP-48](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0048.md) | 1.1.0 | contract interface specification |
 
+For example, check the local Go toolchain and the pinned SDK dependency with:
+
+```console
+$ go version
+$ go list -m github.com/stellar/go-stellar-sdk
+```
+
 > **On the SDK:** the original plan named `github.com/stellar/go`. That module is
 > now formally deprecated — its `go.mod` carries
 > `// Deprecated: Use github.com/stellar/go-stellar-sdk instead` — so SoroVault
@@ -83,8 +91,15 @@ Worth writing down, because it is the part that is easy to get wrong:
    contract's `ScAddress`, the key `ScvLedgerKeyContractInstance`, and
    `Persistent` durability. `getLedgerEntries` returns a `ContractDataEntry`
    whose `Val.Instance.Executable.WasmHash` names the module.
-   - A Stellar asset contract has no `WasmHash` — it is built into the host, so
-     there is no interface to decode. SoroVault reports this distinctly.
+   - A Stellar Asset Contract has no `WasmHash` — it is built into the host, so
+     there is no uploaded interface to decode. SoroVault recognizes the on-ledger
+     `CONTRACT_EXECUTABLE_STELLAR_ASSET` discriminant and serves the documented
+     built-in interface under the stable identifier
+     `builtin:stellar-asset-contract:v1`. Its interface JSON is marked
+     `builtin: true` and cites the [official SAC specification](https://developers.stellar.org/docs/tokens/stellar-asset-contract).
+     Registering an SAC now returns its interface instead of the previous HTTP
+     422 response; `wasm_hash` is omitted from the contract interface response
+     and `interface_id` identifies the built-in definition.
 2. **Contract code.** Build a `LedgerKey` for `ContractCode` keyed by that hash.
    `getLedgerEntries` returns a `ContractCodeEntry` holding the module bytes.
    The hash is the SHA-256 of the module, which is what makes it a usable
@@ -102,7 +117,56 @@ Worth writing down, because it is the part that is easy to get wrong:
    error either.
 
 The SDK does not parse WASM custom sections, so `internal/wasm` implements the
-small amount of the binary format that step 3 needs.
+small amount of the binary format that step 3 needs. With `module` as the bytes
+from step 2, `bytes` from the standard library, `wasm` from `internal/wasm` and
+`xdr` from `github.com/stellar/go-stellar-sdk/xdr`, steps 3 and 4 are:
+
+```go
+spec, err := wasm.CustomSection(module, wasm.SectionContractSpec) // "contractspecv0"
+if err != nil {
+    return err // no spec section: nothing to decode
+}
+
+r := bytes.NewReader(spec)
+for r.Len() > 0 {
+    var entry xdr.ScSpecEntry
+    if _, err := xdr.Unmarshal(r, &entry); err != nil {
+        return err
+    }
+    // one function, type, event or constant of the interface
+}
+```
+
+### Link previews and sitemaps
+
+Set `PUBLIC_URL` to the externally reachable origin (for example,
+`https://registry.example.org`) to enable the XML sitemap at `/sitemap.xml`
+and canonical Open Graph URLs on contract pages. Contract pages include
+an escaped description with the network, number of functions, and first
+five function names. Sitemaps use `last_refreshed` for `<lastmod>`, and
+registries with over 49,999 contracts use a sitemap index that links to
+bounded pages of at most 50,000 URLs. When `PUBLIC_URL` is unset the
+sitemap is unavailable (404).
+
+For example:
+
+```console
+$ PUBLIC_URL=https://registry.example.org sorovault serve
+$ curl -s localhost:8080/sitemap.xml
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://registry.example.org/</loc>
+  </url>
+  <url>
+    <loc>https://registry.example.org/contracts/CDZZ…4PAN?network=testnet</loc>
+    <lastmod>2026-08-07T12:00:00Z</lastmod>
+  </url>
+</urlset>
+$ curl -s 'localhost:8080/contracts/CDZZ…4PAN?network=testnet' \
+    | grep -o '<meta property="og:url"[^>]*>'
+<meta property="og:url" content="https://registry.example.org/contracts/CDZZ…4PAN?network=testnet">
+```
 
 ## Quickstart
 
@@ -120,6 +184,16 @@ Then register a contract and browse it:
 $ curl -X POST localhost:8080/api/contracts \
     -H 'content-type: application/json' \
     -d '{"contract_id":"CDZZXVGUCLBUTE3WDD6TF2NXPTBPOYTVPPBBIZMSPVIQLUG226XJ4PAN"}'
+```
+
+See what SoroVault decoded:
+
+```console
+$ curl -s localhost:8080/api/contracts/CDZZXVGUCLBUTE3WDD6TF2NXPTBPOYTVPPBBIZMSPVIQLUG226XJ4PAN \
+    | jq '.interface.functions[].name'
+"vote"
+"has_voted"
+"initialize"
 ```
 
 Open <http://localhost:8080> for the browse UI.
@@ -144,6 +218,13 @@ $ sha256sum -c checksums.txt --ignore-missing
 $ jq '.packages[] | {name, version}' sorovault_1.2.3_linux_amd64.tar.gz.sbom.json
 ```
 
+For example, download the Linux archive and its verification files for a release:
+
+```console
+$ gh release download 1.2.3 --repo soroworks/sorovault \
+    --pattern 'sorovault_1.2.3_linux_amd64.tar.gz*'
+```
+
 Container images are published as `ghcr.io/soroworks/sorovault:<version>` and
 `:latest` for `linux/amd64` and `linux/arm64`.
 
@@ -161,11 +242,24 @@ $ helm upgrade --install sorovault ./deploy/helm/sorovault \\
   --set database.existingSecret=sorovault-db
 ```
 
+The equivalent settings can be kept in a values file:
+
+```yaml
+database:
+  existingSecret: sorovault-db
+config:
+  rpcUrl: https://soroban-testnet.stellar.org
+  networkPassphrase: Test SDF Network ; September 2015
+```
+
 The secret name and key, image, service, and SoroVault environment settings can
 be overridden in a values file. `RPC_URL`, `NETWORK_PASSPHRASE`, `HTTP_ADDR`,
 `LOG_LEVEL`, `RPC_TIMEOUT`, and `REFRESH_INTERVAL` are exposed under `config`;
 use `extraEnv` for other environment variables. The server and migration Job
 run non-root with read-only root filesystems.
+
+For production deployment — sizing, backups, upgrades and monitoring — see
+[docs/operations.md](docs/operations.md).
 
 ### Running locally
 
@@ -179,26 +273,116 @@ $ go run ./cmd/sorovault add CDZZXVGUCLBUTE3WDD6TF2NXPTBPOYTVPPBBIZMSPVIQLUG226X
 $ go run ./cmd/sorovault serve
 ```
 
+Check that the server is answering before going further:
+
+```console
+$ curl -s localhost:8080/healthz | jq .status
+"ok"
+```
+
 ## Configuration
 
-All configuration is environment variables. Only `DATABASE_URL` (or the path in `DATABASE_URL_FILE`, read from the filesystem) is required.
+All configuration is environment variables. Only `DATABASE_URL` (or the path in `DATABASE_URL_FILE`, read from the filesystem) is required. For example:
+
+```console
+$ export DATABASE_URL='postgres://sorovault@localhost:5432/sorovault?sslmode=disable'
+$ sorovault config show --json | jq .DATABASE_URL
+"postgres://sorovault@localhost:5432/sorovault?sslmode=disable"
+```
+
+### A YAML file as the base layer
+
+As the settings list grows, a reviewed file is easier to manage than a wall
+of exports. Pass `--config sorovault.yaml` (the `CONFIG_PATH` env var works
+too) and the file's values sit under the environment: the environment
+overrides the file setting by setting — an operator who exported a
+variable did so deliberately, usually in a container — and defaults still
+apply below both. The file's keys are these same env-var names,
+case-insensitively, so `http_addr:` and `HTTP_ADDR:` are the same key, and
+the types YAML gives the document (`read_only: true`, `rpc_timeout: 30s`)
+read as the settings they look like. A key that is not one of the names
+in the table above is an error naming the key, never a setting silently
+ignored, so a spelling slip cannot "work" by doing nothing.
+
+```yaml
+http_addr: ":8080"
+rpc_timeout: 30s
+refresh_interval: 6h
+read_only: true
+cors_origins: "https://dashboard.example.com"
+```
+
+Then start the server with that file:
+
+```console
+$ sorovault --config sorovault.yaml serve
+```
+
+Run `sorovault config show` to print the effective configuration — file,
+environment and defaults merged — with the secrets redacted: the
+connection string keeps its host and loses its password, tokens report
+only how many are configured, and the webhook secret is not even shaped
+back out of what it became. `--json` prints the same rows for scripts.
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | — | Postgres connection string. **Required** (or set `DATABASE_URL_FILE` to read it from a file). |
 | `MAX_CONCURRENT_REGISTRATIONS` | `4` | how many registrations and refreshes run at once |
-| `RPC_URL` | `https://soroban-testnet.stellar.org` | Stellar RPC endpoint |
-| `NETWORK_PASSPHRASE` | `Test SDF Network ; September 2015` | the network you expect `RPC_URL` to serve |
-| `HTTP_ADDR` | `:8080` | listen address |
+| `DATABASE_MAX_CONNS` | pgx's own (the greater of 4 or the CPU count) | most connections the pool holds open |
+| `DATABASE_MIN_CONNS` | `0` | connections the pool keeps open between requests |
+| `RPC_URL` | `https://soroban-testnet.stellar.org` | Stellar RPC endpoint contract code and upgrade events are read from (must be non-empty; e.g. `https://rpc-futurenet.stellar.org` for futurenet) |
+| `NETWORK_PASSPHRASE` | `Test SDF Network ; September 2015` | the network you expect `RPC_URL` to serve (e.g. `Public Global Stellar Network ; September 2015` for mainnet) |
+| `HTTP_ADDR` | `:8080` | listen address for the JSON API and browse UI; an empty host listens on all interfaces, e.g. `127.0.0.1:8080` for loopback only (`--addr` overrides it) |
+| `METRICS_ADDR` | — (off) | separate `host:port` serving Prometheus metrics at `GET /metrics`; must differ from `HTTP_ADDR`. See [Metrics](#metrics) |
+| `TLS_CERT_FILE` | — | PEM certificate path; set with `TLS_KEY_FILE` to serve HTTPS (`--tls-cert` overrides) |
+| `TLS_KEY_FILE` | — | PEM private key path; set with `TLS_CERT_FILE` (`--tls-key` overrides) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
-| `RPC_TIMEOUT` | `30s` | bound on a single contract fetch |
+| `LOG_FORMAT` | `text` | `text` for people, `json` for one parseable object per line |
+| `RPC_TIMEOUT` | `30s` | bound on a single contract fetch and on each `doctor` check |
 | `REFRESH_INTERVAL` | `0` (off) | re-check registered contracts this often while serving; minimum `1m` |
 | `REFRESH_WEBHOOK_URL` | — | post a JSON message here whenever a refresh finds an upgraded contract |
 | `REFRESH_WEBHOOK_SECRET` | — | sign webhook payloads with HMAC-SHA256 |
+| `REFRESH_EVENTS` | `false` | follow the network's upgrade events and refresh a contract as soon as it is upgraded; needs `REFRESH_INTERVAL` |
+| `REFRESH_EVENTS_INTERVAL` | `10s` | how often new upgrade events are read; minimum `2s` |
+| `SIGNING_KEY` | — | sign interface responses with this Ed25519 key (base64 32-byte seed; or `SIGNING_KEY_FILE`). `sorovault keygen` makes one |
+| `SIGNING_RETIRED_KEYS` | — | comma-separated base64 public keys of earlier signing keys, kept at `GET /api/keys` so old signatures stay verifiable |
+| `RATE_LIMIT_PER_MINUTE` | `30` | registrations and refreshes allowed per client per minute |
+| `RATE_LIMIT_BURST` | `10` | how many of those may arrive at once |
+| `TRUST_X_FORWARDED_FOR` | `false` | use the first `X-Forwarded-For` address as the client; only behind a trusted proxy |
+| `CORS_ORIGINS` | — | comma-separated exact browser origins, or `*` for read-only routes only |
+| `READ_ONLY` | `false` | refuse every write endpoint with 405; reads and automatic refreshes stay on (`--read-only` overrides) |
+| `API_TOKENS` | — | comma-separated bearer tokens the write endpoints accept; unset keeps writes public |
+| `CONFIG_PATH` | — | YAML config file whose values sit under the environment (`--config` names it explicitly) |
 
-`NETWORK_PASSPHRASE` is a guard, not a source of truth. SoroVault reads the real
-passphrase from the RPC endpoint and refuses to proceed if the two disagree, so
-a stale `RPC_URL` cannot quietly file mainnet contracts under `testnet`.
+`DATABASE_URL` is the only required variable (default: none). It is a standard
+PostgreSQL connection string, for example
+`postgres://sorovault:password@localhost:5432/sorovault?sslmode=disable`. If
+your platform mounts secrets as files, set `DATABASE_URL_FILE` to the path
+instead; the file's trailing newline is trimmed. Setting both is a startup
+error. `sslmode=verify-full` (or your platform's equivalent) is recommended for
+any database that is not on a private loopback network.
+
+`HTTP_ADDR` is the listen address for the JSON API and browse UI (default:
+`:8080`). The default binds on all interfaces; to restrict to loopback, set it
+to `127.0.0.1:8080`. When TLS terminates at a reverse proxy, bind SoroVault to
+a private address reachable by the proxy (use `127.0.0.1:8080` when both run on
+the same host); see the [TLS and the
+proxy](#tls-and-the-proxy) section in the operations guide. `--addr` overrides
+this variable for the duration of one `serve` invocation.
+
+`RPC_URL` sets the Stellar RPC endpoint that SoroVault reads contract code,
+network passphrases, and upgrade events from (default:
+`https://soroban-testnet.stellar.org`). It must be non-empty at startup. For
+example, set `RPC_URL=https://rpc-futurenet.stellar.org` for futurenet or point
+it at a dedicated mainnet RPC provider (and update `NETWORK_PASSPHRASE` to
+match).
+
+`NETWORK_PASSPHRASE` is a guard, not a source of truth (default:
+`Test SDF Network ; September 2015`). SoroVault reads the real passphrase from
+the `RPC_URL` endpoint and refuses to proceed if the two disagree, so a stale
+`RPC_URL` cannot quietly file mainnet contracts under `testnet`. For example,
+set `NETWORK_PASSPHRASE="Public Global Stellar Network ; September 2015"` for
+mainnet (`public`) or `"Test SDF Future Network ; October 2022"` for futurenet.
 
 ### Automatic refresh
 
@@ -209,15 +393,173 @@ exactly as `POST /api/contracts/{id}/refresh` would record it; an unchanged
 one costs a single `getLedgerEntries` call and is not re-downloaded. Refreshes
 are spread at even offsets across the interval to avoid an RPC traffic burst.
 
+A rate-limited RPC response pauses the sweep and retries that contract with
+exponential backoff, capped at 16 seconds. After five retries, the sweep stops
+and leaves remaining contracts stale for the next scheduled sweep; the rate
+limit is logged once rather than once per contract.
+
 A contract that fails to refresh — expired, or an RPC error — is logged and
 skipped, and the sweep carries on. One sweep runs at startup and then one per
 interval; a sweep in progress at shutdown is cancelled before the database is
 closed.
 
+For example, to re-check every registered contract every six hours:
+
+```console
+$ REFRESH_INTERVAL=6h sorovault serve
+```
+
+To also receive webhook notifications when a contract is upgraded:
+
+```console
+$ REFRESH_INTERVAL=6h \
+  REFRESH_WEBHOOK_URL=https://hooks.example.com/sorovault \
+  REFRESH_WEBHOOK_SECRET=my-secret-key \
+  sorovault serve
+```
+
+### Metrics
+
+Set `METRICS_ADDR` (for example `127.0.0.1:9090`) and `sorovault serve` exposes
+Prometheus metrics at `GET /metrics` on that address — a listener of its own,
+so the registry's public port never serves operational detail, and off unless
+you ask for it. Binding to loopback or a private interface and letting
+Prometheus scrape it there is the intended setup. The address must differ from
+`HTTP_ADDR`, and a port already in use fails startup rather than leaving
+metrics silently absent.
+
+| Metric | Type | What it says |
+|---|---|---|
+| `sorovault_refresh_sweeps_total` | counter | scheduled sweeps that completed |
+| `sorovault_refresh_sweep_errors_total` | counter | scheduled sweeps that could not run (RPC or store down) |
+| `sorovault_refresh_contracts_checked_total` | counter | contracts sweeps attempted |
+| `sorovault_refresh_contracts_changed_total` | counter | contracts sweeps found upgraded |
+| `sorovault_refresh_contracts_failed_total` | counter | contracts sweeps could not refresh |
+| `sorovault_refresh_contracts_missing_total` | counter | contracts sweeps found gone from the network |
+| `sorovault_refresh_contracts_busy_total` | counter | contracts sweeps skipped at the concurrency limit |
+| `sorovault_refresh_last_success_timestamp_seconds` | gauge | Unix time the last sweep completed; `0` until one has |
+| `sorovault_contracts_registered{network}` | gauge | contracts in the registry, counted at scrape time; no series until a network has a contract |
+| `sorovault_http_requests_total{method,route,code}` | counter | requests by route pattern (`/api/contracts/{id}`, never the raw path) |
+| `sorovault_http_request_duration_seconds{method,route}` | histogram | request latency by route pattern |
+
+The standard `go_*` and `process_*` collectors are included. The refresh
+counters are fed from each scheduled sweep's summary — the one the log line
+reports — so they only move when `REFRESH_INTERVAL` is set; `refresh --all`
+from the CLI is a separate process and does not count. Routes no router matched
+are labelled `unmatched` and unusual methods `OTHER`, so a client cannot mint
+new series. A useful alert is a stale success timestamp:
+
+```yaml
+- alert: SoroVaultRefreshStalled
+  expr: time() - sorovault_refresh_last_success_timestamp_seconds > 3 * 6 * 3600  # 3 × REFRESH_INTERVAL=6h
+```
+
+### Refreshing on upgrade events
+
+Polling finds an upgrade up to a whole interval late, and re-checks every
+contract to find the few that changed. When a contract replaces its code, the
+network emits a `system` event with the topics `executable_update`, the old
+executable and the new one. Set `REFRESH_EVENTS=true` and `serve` follows those
+events through `getEvents`, and refreshes just the registered contracts they
+name, within `REFRESH_EVENTS_INTERVAL` of the upgrade. Events about contracts
+nobody registered cost no RPC work, and a contract upgraded several times
+between two reads is refreshed once.
+
+For example, with `DATABASE_URL` and `RPC_URL` already in the environment:
+
+```console
+$ REFRESH_INTERVAL=6h \
+  REFRESH_EVENTS=true \
+  REFRESH_EVENTS_INTERVAL=10s \
+  sorovault serve
+```
+
+Polling does not go away: `REFRESH_INTERVAL` is required alongside, and keeps
+sweeping as a slow safety net for whatever an event might miss (a refresh that
+failed, for one).
+
+The position read up to is saved in the database after each page of events, so
+a restart resumes where it stopped. Two things leave no usable position, and
+both are answered with a full sweep instead of a guess:
+
+- the first run, which has no saved position; and
+- a saved position older than the RPC's retention (the RPC keeps about a week
+  of ledgers), because upgrades in the gap can no longer be read.
+
+In both, the position is moved to the newest ledger *before* the sweep starts,
+so an upgrade that lands during the sweep is read by the next poll.
+
+### Read-only mode
+
+Set `READ_ONLY=true` (or pass `--read-only`) and serve refuses every write
+endpoint with **405** — registrations, refreshes, source and deprecation
+edits, subscriptions. The routes stay mounted, so a writer is told the
+method is refused rather than sent a 404 that reads as an unknown resource;
+`GET /api/stats` reports the mode under `read_only`. Reads keep working,
+and the automatic refresher keeps the mirror current on its `REFRESH_INTERVAL`
+schedule, since a sweep is not subject to the HTTP restriction. The browse UI
+hides its register form. A common pairing: `REFRESH_INTERVAL=6h READ_ONLY=true`
+publishes a registry that stays current but takes nothing new from the public.
+
+For example, start a mirror that only follows upgrades:
+
+```console
+$ REFRESH_INTERVAL=6h READ_ONLY=true sorovault serve   # terminal 1
+$ curl -si -X POST localhost:8080/api/contracts \      # terminal 2
+    -H 'content-type: application/json' \
+    -d '{"contract_id":"CDZZXVGUCLBUTE3WDD6TF2NXPTBPOYTVPPBBIZMSPVIQLUG226XJ4PAN"}'
+HTTP/1.1 405 Method Not Allowed
+Content-Type: application/json; charset=utf-8
+
+{"error":"this SoroVault is running read-only; write access is disabled"}
+$ curl -s localhost:8080/api/stats | jq .read_only
+true
+```
+
+### Restricting writes to token holders
+
+Set `API_TOKENS` to one or more comma-separated tokens and every write
+endpoint — registering (single and batch), cataloguing WASM, refreshes, source
+and deprecation edits, subscriptions — requires `Authorization: Bearer
+<token>`. Reads stay public: a registry's value is that anyone can browse it,
+and the mode still honors `READ_ONLY` if both are set (405 wins, since a
+read-only server refuses writes anyway). Each token must be at least 16
+characters (they are secrets: `openssl rand -hex 32` or equivalent) and no
+two may repeat; the server refuses to start otherwise. Configure several
+tokens, hand one to each tool that needs to write, and rotate by adding a
+new token before removing the old.
+
+Tokens are compared in constant time and never logged or echoed. Note the
+boundary honestly: the browse UI has no way to carry a bearer token, so its
+register form is disabled while tokens are configured — use the JSON API for
+writes. `GET /api/stats` stays public and is unaffected.
+
+For example, generate a token, start the server with it, and pass it on a write
+(the token stays in the environment of both shells):
+
+```console
+$ export API_TOKENS="$(openssl rand -hex 32)"
+$ sorovault serve                                  # terminal 1
+$ curl -X POST localhost:8080/api/contracts \      # terminal 2
+    -H 'content-type: application/json' \
+    -H "Authorization: Bearer $API_TOKENS" \
+    -d '{"contract_id":"CDZZXVGUCLBUTE3WDD6TF2NXPTBPOYTVPPBBIZMSPVIQLUG226XJ4PAN"}'
+```
+
 ### Telling the world about an upgrade
 
 Set `REFRESH_WEBHOOK_URL` and every contract whose interface changes during a
-sweep is posted to it, one message per contract:
+sweep is posted to it, one message per contract. With `DATABASE_URL` and
+`RPC_URL` already in the environment:
+
+```console
+$ REFRESH_INTERVAL=6h \
+  REFRESH_WEBHOOK_URL=https://hooks.example.com/sorovault \
+  REFRESH_WEBHOOK_SECRET=replace-me \
+  sorovault serve
+```
+
+The payload for one change looks like this:
 
 ```json
 {
@@ -251,6 +593,184 @@ A receiver recomputes it over the body it received and compares the two in
 constant time. A mismatch means the payload was tampered with, or did not
 come from SoroVault at all.
 
+### Who deployed a contract
+
+On registration SoroVault works out which account created the contract and in
+which ledger, and stores both. They appear in the API (`origin` in
+`GET /api/contracts/{id}`, `creator` and `created_ledger` in listings) and on
+the contract page. When they cannot be determined the API says so
+(`"origin": {"known": false}`) and the page says "Unknown"; a missing creator
+is never shown as an empty one.
+
+```console
+$ curl -s localhost:8080/api/contracts/CDZZ…4PAN | jq '.origin'
+{
+  "known": true,
+  "creator": "GDUZ…7Q4K",
+  "created_ledger": 1478234
+}
+```
+
+The creator is found from the RPC's own history: the instance entry says which
+ledger last modified it, and if that ledger holds a transaction that *created*
+the entry, that transaction's source account (or the operation's, when it has
+its own) is the creator. This has two limits, both deliberate:
+
+- The RPC keeps about a week of ledgers, so a contract older than that cannot
+  be traced.
+- A contract modified since it was created — upgraded, or with instance
+  storage written — has a "last modified" ledger that is no longer its
+  creation. SoroVault reports it as unknown rather than guess, because
+  publisher verification (below) trusts this value.
+
+Horizon, which keeps full history, could answer both cases, but it has no
+lookup by contract; finding a creation there means scanning operations. The
+lookup sits behind `stellar.OriginFinder`, so a Horizon-backed finder can be
+added without touching the registry.
+
+`sorovault backfill-origins` fills in contracts registered before this existed,
+or whose lookup failed. It only looks at contracts still without a creator, so
+it is safe to run repeatedly.
+
+For example, a contract whose deployer is known answers:
+
+```console
+$ curl -s localhost:8080/api/contracts/CDZZ…4PAN | jq .origin
+{
+  "known": true,
+  "creator": "GABC…XYZ",
+  "created_ledger": 4242
+}
+```
+
+When the origin could not be determined, the same request answers `"origin": {"known": false}` instead. Running `sorovault backfill-origins` retries the lookup for contracts that lack one.
+
+### Verified publishers
+
+Anyone can register a contract and attach a source link, so a listing alone
+does not say who stands behind it. A publisher who controls the account that
+deployed a contract can prove it by signing a claim:
+
+```console
+$ export SOROVAULT_PUBLISHER_SECRET=S…     # the deploying account's secret seed
+$ sorovault claim sign CDZZ…4PAN --name "ZK Vote" \
+    --source-url https://github.com/example/zkvote \
+  | curl -X POST -H 'content-type: application/json' -d @- \
+    https://registry.example/api/contracts/CDZZ…4PAN/verify
+```
+
+The request body it prints carries the claim and the signature over it:
+
+```json
+{
+  "claim": {
+    "network": "testnet",
+    "contract_id": "CDZZXVGUCLBUTE3WDD6TF2NXPTBPOYTVPPBBIZMSPVIQLUG226XJ4PAN",
+    "name": "ZK Vote",
+    "source_url": "https://github.com/example/zkvote",
+    "issued_at": "2026-08-07T12:00:00Z"
+  },
+  "signature": "5N3k…bQ0=",
+  "signer": "GDUZ…7Q4K"
+}
+```
+
+`claim sign` signs locally and prints the request body; the seed is read from
+the environment (never a flag) and is never sent anywhere. The signed message is
+`sorovault-claim-v1\n` followed by the [canonical JSON](#signed-attestations) of
+`{v, network, contract_id, name, source_url, source_commit?, wasm_hash?,
+issued_at}`, signed with the account's Ed25519 key, so any Stellar SDK can
+produce it.
+
+The registry accepts a claim when all of these hold, and otherwise refuses it
+with the reason:
+
+| Check | Refusal |
+|---|---|
+| well formed, and for this registry's network | `400` |
+| the signature verifies against the signing account | `400` |
+| issued within the last 15 minutes (and not in the future) | `422` stale |
+| if it pins a `wasm_hash`, the contract still runs that version | `422` stale |
+| the deployer is known | `422` |
+| the signer is the account that created the contract | `403` |
+
+The signature is checked before the registry is consulted, so nobody can probe
+what is registered without a valid signature. The 15-minute window is what stops
+a captured claim being replayed later.
+
+On success the contract is marked verified and takes the claim's name and source.
+The API reports `verified: {publisher, verified_at, wasm_hash, current}`, where
+`current` goes false if the contract is upgraded afterwards (the publisher
+vouched for an earlier version), and the UI shows a badge.
+
+The deployer is the only relationship accepted. A contract's "admin" is a
+convention of each contract, not something the network records, so honouring it
+would mean guessing at storage layouts. A publisher whose deploying account
+differs from the one they sign with can sign with the deployer.
+
+### Signed attestations
+
+A client that trusts SoroVault's decoded interfaces has to trust the transport
+and the server. With a signing key, every interface response says which
+registry produced it, in a way that survives caches and mirrors.
+
+```console
+$ sorovault keygen > signing.key          # seed on stdout; key id and public key on stderr
+$ SIGNING_KEY_FILE=signing.key sorovault serve
+```
+
+`GET /api/contracts/{id}` and `GET /api/wasm/{hash}` then carry two headers:
+
+```
+X-SoroVault-Attestation: <base64 Ed25519 signature>
+X-SoroVault-Key-Id: 65b60673d6ed884b
+```
+
+and `GET /api/keys` publishes the public keys to verify against (the current key
+first, then any in `SIGNING_RETIRED_KEYS`). To rotate: generate a new key, move
+the old public key into `SIGNING_RETIRED_KEYS`, and set `SIGNING_KEY` to the new
+seed; old signatures keep verifying and new responses use the new key.
+
+The signature covers the string `sorovault-attestation-v1\n` followed by the
+canonical JSON of
+
+```json
+{"contract_id": "C…", "interface": { … }, "network": "testnet", "v": 1, "wasm_hash": "…"}
+```
+
+built from the response body the client already has (`contract_id` is left out
+for `/api/wasm/{hash}`), so verifying needs no further request. The canonical
+form is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) for the integer-only
+documents SoroVault serves: no whitespace, object keys sorted by UTF-16 code
+unit, strings escaping only `"`, `\` and control characters (`<`, `&` and
+U+2028 are written as themselves), integers as digits. The domain prefix means
+a signature made for an attestation can never be replayed as a publisher claim.
+
+Verifiers: Go has `attest.VerifyResponse`; TypeScript has
+[`clients/typescript/verify.ts`](clients/typescript/verify.ts) (WebCrypto, no
+dependencies). Both are tested against the same fixed vectors in
+[`internal/attest/testdata/vectors.json`](internal/attest/testdata/vectors.json),
+which include the awkward cases (HTML characters, U+2028, astral characters, the
+full `u32` range), so the two implementations cannot silently drift. Pin the
+public key from a channel you trust: verifying against a key fetched from the
+same mirror proves nothing.
+
+For example, verifying a response with the TypeScript implementation:
+
+```ts
+import { verifyResponse } from "./verify";
+
+// In production, pin these keys: keys fetched from the same mirror prove nothing.
+const { keys } = await (await fetch("https://registry.example/api/keys")).json();
+const res = await fetch("https://registry.example/api/contracts/CDZZ…4PAN");
+const body = await verifyResponse(res, keys);   // rejects unless the signature verifies
+console.log(body);
+```
+
+An attestation says a registry decoded *this interface from this WASM hash*; it
+does not say the WASM is safe or that the publisher is who they claim — that is
+what verification above is for.
+
 ### Contracts that left the network
 
 A contract instance expires once it has not been used for a while. When a
@@ -262,6 +782,18 @@ refresh cannot find a contract, the registry records when it first noticed —
   "contract_id": "CDZZ…4PAN",
   "network": "testnet",
   "current_wasm_hash": "c618da…0781",
+  "missing_since": "2026-08-07T12:00:00Z"
+}
+```
+
+The listing carries the same timestamp, so a sweep over the registry can pick
+out what has gone:
+
+```console
+$ curl -s 'localhost:8080/api/contracts?q=zkvote' \
+    | jq '.contracts[] | {contract_id, missing_since}'
+{
+  "contract_id": "CDZZXVGUCLBUTE3WDD6TF2NXPTBPOYTVPPBBIZMSPVIQLUG226XJ4PAN",
   "missing_since": "2026-08-07T12:00:00Z"
 }
 ```
@@ -279,6 +811,12 @@ so the number of registrations running at once is what keeps peak memory
 finite. `MAX_CONCURRENT_REGISTRATIONS` (default `4`) bounds it, across every
 client: the API, the CLI and the background refresher all draw on the same
 budget, because they all download modules.
+
+Raise the limit when the host has memory to spare, or lower it on a small one:
+
+```console
+$ MAX_CONCURRENT_REGISTRATIONS=8 sorovault serve
+```
 
 A request that cannot be given a slot waits a couple of seconds for one and
 is then refused with **503** and a `Retry-After` header, rather than queueing
@@ -301,19 +839,107 @@ picks it up on the next sweep, since a contract that was not refreshed stays
 stale. The browse UI's registration form draws on the same budget and shows
 the same **503**, with the `Retry-After` header, inline on the page.
 
+### Connection pool
+
+SoroVault talks to Postgres through pgx's pool. Two variables size it:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_MAX_CONNS` | pgx's own (the greater of 4 or the CPU count) | the most connections the pool holds open |
+| `DATABASE_MIN_CONNS` | `0` | the connections the pool keeps open between requests |
+
+Both are optional. Leaving them unset changes nothing: pgx sizes the pool,
+as it always has — the greater of 4 or the CPU count for the maximum, and
+none for the minimum. A value that is not a whole number, or that falls
+outside the accepted range — `1` to `10000` for the maximum, `0` to `10000`
+for the minimum — is a startup error rather than a silent fallback, and so
+is a minimum above the maximum.
+
+**Precedence.** pgx also reads `pool_max_conns` and `pool_min_conns` from
+the connection string:
+
+```text
+postgres://…/sorovault?sslmode=disable&pool_max_conns=8
+```
+
+The environment wins. `DATABASE_MAX_CONNS`, when it is set, replaces
+whatever `pool_max_conns` says, and `DATABASE_MIN_CONNS` replaces
+`pool_min_conns`. When the environment variable is unset the connection
+string's parameter applies, and when that is absent too, pgx's own default
+does. A connection string is often shared with other tools, so this keeps
+one deployment's settings from moving another's.
+
+**Sizing.** A Postgres connection is a server-side process: each one costs
+a few megabytes of memory on the server and a file descriptor on both ends.
+A sensible maximum is therefore well below the database's own
+`max_connections` (100 by default), leaving room for the migrations, the
+`psql` sessions and the monitoring that share the same server.
+
+SoroVault is mostly read-only — API reads are short queries, and a refresh
+sweep is the only sustained traffic — so the default pool is usually
+enough. Raise `DATABASE_MAX_CONNS` when requests queue behind a busy pool
+(`pool timeout` errors, or latency that grows with load), not because the
+number sounds better. Lower it on a small managed database, where the
+connection limit is often lower than Postgres's own default.
+
+Connections are opened on demand, so a large maximum costs nothing until
+the traffic arrives. `DATABASE_MIN_CONNS` keeps that many open between
+requests, which saves the handshake on the first request after an idle
+period; it is worth setting only when that latency matters and the database
+can afford the connections.
+
+**Example**
+
+Set `DATABASE_MAX_CONNS` to limit the maximum pool size, or `DATABASE_MIN_CONNS`
+to keep a minimum number of connections open between requests:
+
+```console
+$ export DATABASE_MAX_CONNS=20
+$ sorovault serve
+```
+
+Or override via the connection string:
+
+```text
+postgres://sorovault:password@localhost:5432/sorovault?sslmode=disable&pool_max_conns=20
+```
+
+The environment variable takes precedence over the connection string parameter.
+
+```console
+$ export DATABASE_MIN_CONNS=2
+$ sorovault serve
+```
+
+```text
+postgres://sorovault:password@localhost:5432/sorovault?sslmode=disable&pool_min_conns=2
+```
+
+The `migrate` command does not use this pool: it opens its own connection
+through golang-migrate, and migrations are short-lived either way.
+
 ## HTTP API
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/contracts` | list contracts — `?q=`, `?function=`, `?type=`, `?network=`, `?limit=`, `?offset=` |
-| `POST` | `/api/contracts` | register a contract — `{"contract_id": "C…"}` |
+| `GET` | `/api/contracts` | list contracts — `?q=`, `?function=`, `?type=`, `?network=`, `?limit=`, `?cursor=` (`?offset=` still works but is deprecated; a cursor walk sees contracts registered mid-walk exactly once, an offset page repeats and skips them) |
+| `POST` | `/api/contracts` | register a contract — `{"contract_id": "C…", "name": "Example Token"}` (`name` optional) |
 | `POST` | `/api/contracts:batch` | register up to 20 contracts in one request — `{"contract_ids": ["C…", "C…"]}` |
 | `POST` | `/api/wasm/{hash}` | catalog uploaded code before a contract runs it |
 | `GET` | `/api/wasm/{hash}` | read a catalogued uploaded-code interface — `?network=` |
+| `GET` | `/api/contracts/{id}` | the decoded ABI — `?network=`, `?wasm_hash=`, `?download=1` |
+| `PATCH` | `/api/contracts/{id}` | rename a contract — `{"name": "…"}` |
 | `GET` | `/api/wasm/{hash}/contracts` | every contract running a given WASM — `?network=`, `?ever=`, `?limit=`, `?offset=` |
 | `GET` | `/api/contracts/{id}` | the decoded ABI — `?network=`, `?wasm_hash=` |
+| `PATCH` | `/api/contracts/{id}` | rename the contract — `{"name": "Example Token"}` |
 | `PUT` | `/api/contracts/{id}/source` | attach a `source_url` and optional `source_commit` |
+| `POST` | `/api/contracts/{id}/verify` | verify the publisher with a claim signed by the deploying account |
+| `GET` | `/api/keys` | public keys that verify interface signatures |
+| `PUT` | `/api/contracts/{id}/deprecation` | mark the contract deprecated — optional `successor` (registered on the same network, not the contract itself) and `note` |
+| `DELETE` | `/api/contracts/{id}/deprecation` | lift the deprecation mark |
 | `GET` | `/api/contracts/{id}/functions/{fn}` | one function in detail |
+| `GET` | `/api/contracts/{id}/functions/{fn}/example.json` | one example argument list for the function — `?wasm_hash=` |
+| `GET` | `/api/contracts/{id}/events` | the contract's event definitions — `?network=`, `?wasm_hash=` |
 | `GET` | `/api/contracts/{id}/client.ts` | typed TypeScript client — `?wasm_hash=`, `?download=1` |
 | `GET` | `/api/openapi.json` | OpenAPI 3.1 description of this API |
 | `GET` | `/api/contracts/{id}/versions` | every stored interface version |
@@ -322,10 +948,41 @@ the same **503**, with the `Retry-After` header, inline on the page.
 | `GET` | `/api/upgrades` | recent interface upgrades, newest first — `?network=`, `?limit=`, `?offset=` |
 | `GET` | `/api/upgrades.atom` | the same upgrades as an Atom 1.0 feed |
 | `GET` | `/healthz` | liveness |
+| `GET` | `/readyz` | readiness: checks Postgres and RPC |
+
+Worked examples for each route, with requests and abbreviated responses, are in
+[docs/api-recipes.md](docs/api-recipes.md).
 
 `POST /api/contracts` returns **201** when the contract is new and **200** when
 it was already registered, so it is safe to retry. Passing `?wasm_hash=` to a
 read selects a superseded version instead of the current one.
+
+**Names.** A contract can carry an operator-chosen display name, which the
+browse UI shows and `?q=` searches. Set it when registering (`"name"` on
+`POST /api/contracts`, or `sorovault add <contract_id> --name "Example Token"`)
+or later with `PATCH /api/contracts/{id}`. Names are trimmed, at most 100
+characters, and may not contain control characters; anything else is a 400.
+Registering or refreshing without a name keeps the existing one, so a refresh
+never clears it:
+
+```console
+$ curl -X PATCH localhost:8080/api/contracts/CDZZ…4PAN \
+    -H 'Content-Type: application/json' -d '{"name": "zkVote"}'
+{"contract_id":"CDZZ…4PAN","network":"testnet","name":"zkVote",…}
+```
+
+`GET /api/contracts/{id}/functions/{fn}/example.json` returns an example
+argument list for a call: one deterministic placeholder of each argument's
+type, keyed as the function's JSON Schema spells them, so it validates against
+that schema and can be pasted into a client and edited:
+
+```console
+$ curl -s localhost:8080/api/contracts/CDZZ…4PAN/functions/has_voted/example.json
+{"nullifier":"0000000000000000000000000000000000000000000000000000000000000000"}
+```
+
+`sorovault codegen --lang examples` writes the same examples for every function
+at once, one entry per function name.
 
 **Batches.** `POST /api/contracts:batch` registers up to 20 contracts in one
 request, which is how a tool seeds a whole deployment without making twenty
@@ -359,6 +1016,12 @@ contract in the registry. When a symbol matched, the listing says which:
 ```json
 { "contract_id": "CDZZ…4PAN", "network": "testnet", "matches": ["has_voted", "vote"] }
 ```
+
+A query that matches no name is also matched against the doc comments of the
+contract's functions and user-defined types (not events): there, every word
+of the query must appear as a word of some doc, so `?q=swap rewards` asks
+for both. Contracts whose names matched rank ahead of contracts only their
+documentation matched.
 
 A function removed by an upgrade stops matching; older versions stay
 retrievable by hash but are not searched.
@@ -439,26 +1102,41 @@ GET /api/wasm/c618dae264864ccf446a3c7db27da80c7c83e840131242cc2fe9cd32a2a20781/c
 and have since been upgraded; each result says whether the contract still runs
 it. The contract page links its WASM hash to this listing.
 
+`?download=1` serves a contract's interface as a file rather than a document
+the browser renders — `<contract>.<short-hash>.abi.json` — which is what the
+browse page's download link uses. The file holds the same document the plain
+`GET` returns: the interface, under `interface`, with the contract's metadata
+beside it.
+
 ## CLI
 
 ```console
-sorovault add <contract_id>...      # fetch, decode and register
+sorovault add <contract_id>...      # fetch, decode and register (--from-file; --name for one contract)
 sorovault remove <contract_id>      # delete a contract and its versions (--yes)
-sorovault refresh <contract_id>...  # re-check for an upgraded interface
+sorovault refresh <contract_id>...  # re-check for an upgraded interface (--from-file)
 sorovault refresh --all             # one sweep over every contract (--json)
 sorovault list                      # -q, --function, --type, --network, --limit, --offset
 sorovault get <contract_id>         # --function, --wasm-hash, --json
 sorovault versions <contract_id>    # --network, --json
-sorovault codegen <contract_id>     # --lang ts|md; -o, --wasm-hash, --package
+sorovault codegen <contract_id>     # --lang ts|md|examples; -o, --wasm-hash, --package, --zod
+sorovault codegen <contract_id>     # --lang ts|md|examples; -o, --wasm-hash, --package
+sorovault check-client <client.ts>  # --contract, --api, --network; exits non-zero when stale
 sorovault export [file]             # versioned JSON backup (-o)
 sorovault import [file]             # restore a backup (--merge)
 sorovault serve                     # JSON API + browse UI
+sorovault backfill-origins          # find the creator of contracts that lack one (--json)
+sorovault claim sign <contract_id>  # sign a publisher claim (--name, --source-url, ...)
+sorovault keygen                    # make an attestation signing key
 sorovault migrate                   # apply schema migrations
+sorovault migrate status            # --json
 sorovault doctor                    # check a deployment's health
+sorovault config show               # print the effective configuration, secrets redacted (--json)
 ```
 
 `add` and `refresh` accept several contract IDs and report per-contract
-failures without abandoning the rest. `list` takes `--function` and `--type`
+failures without abandoning the rest. Both accept `--from-file path` to read
+additional IDs, one per line; blank lines and lines beginning with `#` are
+ignored, and `--from-file -` reads standard input. `list` takes `--function` and `--type`
 for the same exact-name filters the API offers. Every read command takes
 `--json`, which emits exactly what the API serves:
 
@@ -519,6 +1197,55 @@ the network. It reads the same configuration as everything else, so a
 deployment missing its `DATABASE_URL` is reported as a configuration error
 rather than a passing check.
 
+### `sorovault migrate status`
+
+Before an upgrade, an operator wants to know what is applied and what is
+pending — without applying anything. `migrate status` says exactly that, and
+nothing more:
+
+```console
+$ sorovault migrate status
+current version: 2
+latest version:  4
+
+pending migrations:
+  VERSION  NAME
+  3        wasm_specs
+  4        contract_source
+```
+
+The version the database has applied, and whether it is dirty, come from
+golang-migrate — the same source `sorovault migrate` applies, so the two
+cannot disagree. The latest version, and the migrations still to come, are
+the ones embedded in this binary. No migration is applied: a status run
+reports and stops there. It does read the database through golang-migrate,
+which creates the migrator's own version table if the database has not been
+migrated yet — nothing else is written. A database role that may only read
+will therefore fail the command; `sorovault doctor` reads the same state
+without writing anything.
+
+The command exits non-zero when migrations are pending, so it can gate a
+deployment. A database marked **dirty** — a migration that failed partway, so
+the schema is in an unknown state — is reported as such, with what to do
+about it, and also exits non-zero.
+
+`--json` emits the same report as JSON, for a gate that reads it rather than
+a person. The `message` says what the report means and what to do about it,
+so a reader of the JSON is told what a reader of the text report is:
+
+```console
+$ sorovault migrate status --json
+{
+  "current_version": 2,
+  "latest_version": 4,
+  "dirty": false,
+  "pending": [
+    { "version": 3, "name": "wasm_specs" },
+    { "version": 4, "name": "contract_source" }
+  ],
+  "message": "2 migration(s) pending; run `sorovault migrate` to apply them"
+}
+```
 ### Shell completion
 
 `sorovault completion bash|zsh|fish|powershell` prints a completion script (this
@@ -581,6 +1308,89 @@ Type mappings follow the Stellar CLI's own bindings (`u64`→`bigint`,
 the SDK unchanged. It requires `@stellar/stellar-sdk` 14 or later and
 `buffer`.
 
+**Events.** Each event the contract declares gets its own types, so an indexer
+need not write them by hand: `<Name>EventPrefix`, the prefix topics as a
+readonly tuple to filter on; `<Name>EventTopics`, the parameters published as
+topics; `<Name>EventData`, the payload shaped by the event's data format (an
+object for `map`, a labelled tuple for `vec`, the bare value for
+`single-value`); and `<Name>Event`, joining the two. The `Event` suffix keeps
+an event clear of a type with the same name, and if a type already holds one
+of those names the event's names take a trailing underscore together:
+
+```ts
+import { VotedEventPrefix, type VotedEvent } from "./zkvote";
+
+VotedEventPrefix;                                    // readonly ["voted"]
+const e: VotedEvent = { topics: { voter: "G…" }, data: { proposal_index: 0 } };
+```
+
+### Runtime validation
+
+TypeScript types disappear at compile time, but a frontend taking user input
+before building a transaction can validate against the same shapes at
+runtime with `--zod` (or `client.ts?zod=1` over the API). The generated file
+gains a schemas section — one Zod schema per struct, union and enum, plus
+one per function's argument list — with the widths enforced exactly:
+integer bounds at each kind's limits and exact byte lengths for
+`BytesN<N>`:
+
+```ts
+import { voteArgsSchema } from "./zkvote";
+
+const args = voteArgsSchema.parse(JSON.parse(input)); // throws before anything ships
+const tx = await client.vote(args);
+```
+
+A schema for a user-defined type references the others through `z.lazy`, so
+recursive interfaces stay legal, and the section compiles standalone: with
+`--zod` the file imports `zod` itself, and a package generated with
+`--package --zod` pins `zod` as a peer dependency at the same version CI
+type-checks the golden validators against.
+
+### Staleness checks
+
+Every generated file embeds the interface version it was built from: the
+`wasmHash` constant next to `contractId` and `networkName`, also visible in
+the file header. When the contract upgrades, a client generated for the old
+interface keeps connecting but calls `vote` against functions that may no
+longer exist. `assertSameWasm(liveHash)` compares the embedded constant with
+the live hash — `GET /api/contracts/{id}` returns `wasm_hash` — warns on a
+mismatch, and returns whether the client still matches:
+
+```ts
+import { assertSameWasm, connect } from "./zkvote";
+
+const meta = await fetch("https://sorovault.example/api/contracts/CDZZ…4PAN").then(r => r.json());
+if (!assertSameWasm(meta.wasm_hash)) {
+  // The contract was upgraded: regenerate, or keep the behavior your
+  // app was built against with the pinned client ?wasm_hash= serves.
+}
+```
+
+Checking is opt-in: nothing happens unless the application calls it, so
+offline use stays untouched, and a project that commits its client keeps it
+byte-identical until the interface actually changes.
+
+### Checking a committed client for staleness
+
+Generated clients embed the WASM hash they were built for as the `wasmHash`
+constant next to `contractId`. For a project that commits its client,
+`sorovault check-client` compares that file with SoroVault's live hash and
+with the client the server would generate now, and names the functions
+added, removed or changed when the interface moved:
+
+```console
+$ sorovault check-client zkvote.ts --contract CDZZ…4PAN --api https://sorovault.example
+zkvote.ts: added to the interface
+tally: added to the interface
+zkvote.ts is stale; regenerate it and commit the result
+```
+
+It exits non-zero when anything differs, so a CI job can fail politely with
+a reason instead of failing deep inside a call. When the committed client
+carries a Zod schemas section, `check-client` detects it and asks for the
+Zod-enabled output, so the schema-carrying flavour is compared like for like.
+
 ### Packages
 
 `--package` writes a complete npm package instead of a bare file, so a client
@@ -632,9 +1442,30 @@ selectable text.
 
 `POST /api/wasm/{hash}` catalogs uploaded code by its 64-character SHA-256
 hash, even before a contract instance uses it. Its decoded interface is then
-available from `GET /api/wasm/{hash}`. Attach a contract repository URL and an
-optional 40- or 64-character commit hash with `PUT /api/contracts/{id}/source`;
-the browse page displays the repository and commit with the interface.
+available from `GET /api/wasm/{hash}`. To see what a module would expose
+before it is ever deployed — a doc comment that should have rendered, a type
+that should have changed — `POST /api/decode` with the file as the request
+body (raw or as a `multipart/form-data` file) answers with the ABI JSON and
+stores nothing; `?format=ts` returns the generated TypeScript client
+instead, and `?format=ts&zod=1` appends Zod schemas the same way
+`client.ts?zod=1` does. The body is limited to 512 KiB, four times the
+128 KiB the network allows as contract code.
+
+Attach a contract repository URL and an optional 40- or 64-character commit
+hash with `PUT /api/contracts/{id}/source`; the browse page displays the
+repository and commit with the interface.
+
+**Deprecation.** When a team migrates off a contract, the registry does not
+stop listing it — deployments keep pointing at it. Warn the people who find
+it: `PUT /api/contracts/{id}/deprecation` marks the contract deprecated,
+optionally naming a `successor` contract and a `note` on how to move over.
+The successor must be registered on the same network, and must be a contract
+other than the one being deprecated. The browse page shows a banner linking
+the successor, the contract responses carry `deprecated_since`, `successor`
+and `deprecation_note`, and `GET /api/contracts/{id}/client.ts` opens its
+generated code with a `@deprecated` note. A refresh never lifts the mark;
+`DELETE /api/contracts/{id}/deprecation` does.
+
 
 ## The ABI JSON
 
@@ -802,9 +1633,19 @@ Contributions welcome. Deliberately **not** built yet:
   and compile-in-CI test pattern.
 - **Resolving contract names.** The schema carries a `name`, but nothing
   populates it yet.
+- **Godoc examples.** `Render` in `internal/model/type.go` has tests but no
+  runnable example. Adding an `ExampleRender` function with a `// Output:`
+  comment to the package test file would show usage in godoc and run as a test.
 Explicitly out of scope: authentication, and any write operation against
 contracts themselves. SoroVault reads chain state; it never sends a transaction.
 
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+
+## Token standard detection
+
+SoroVault classifies a contract against versioned interface definitions after decoding its interface. The first matcher is SEP-41 Soroban Token Interface [v0.5.2](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0041.md), a draft version pinned by the matcher. Matching requires every required function name, ordered argument type, and return type to match exactly; names alone are not enough. The API accepts repeatable `implements` filters, for example `GET /api/contracts?implements=sep41`, and the browse list shows a badge for detected standards.
+
+Existing registry rows are classified on their next successful registration or refresh. The migration does not infer standards from old JSON rows, so an older contract will not appear in a standard-filtered listing until refreshed.

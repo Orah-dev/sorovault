@@ -12,11 +12,20 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/soroworks/sorovault/internal/registry"
+	"github.com/soroworks/sorovault/internal/stellar"
 	"github.com/soroworks/sorovault/internal/store"
+)
+
+const (
+	initialRateLimitBackoff = time.Second
+	maxRateLimitBackoff     = 16 * time.Second
+	maxRateLimitRetries     = 5
 )
 
 // Registry is the slice of *registry.Registry a sweep needs. It is an
@@ -39,25 +48,61 @@ type Options struct {
 	// Notifier, when set, is told about every contract whose interface
 	// changed during a sweep. Delivery is best effort.
 	Notifier Notifier
+	// Broker, when set, fans upgrades out to connected SSE clients. When
+	// nil, New creates a default broker so Refresher.Broker is always
+	// usable.
+	Broker *Broker
+	// SubscriptionClient overrides the HTTP client used to deliver
+	// subscription webhooks. Tests use it; production code leaves it alone
+	// so deliveries go through the private-address guard.
+	SubscriptionClient *http.Client
 	// Logger receives one line per sweep and one per failure. Defaults to
 	// slog.Default.
 	Logger *slog.Logger
 	// Now is the clock; tests replace it. Defaults to time.Now.
 	Now func() time.Time
+	// Events, when set, makes the refresher follow the network's
+	// contract-upgrade events and refresh a contract as soon as it is
+	// upgraded. Polling continues alongside as a slow safety net.
+	Events stellar.UpdateFollower
+	// EventsInterval is how often new events are read. Defaults to ten
+	// seconds.
+	EventsInterval time.Duration
 	// Wait pauses between scheduled refreshes. Tests replace it to avoid
 	// sleeping; the default respects context cancellation.
 	Wait func(context.Context, time.Duration) error
+	// Observer, when set, is told the outcome of every scheduled sweep,
+	// which is how serve feeds its metrics.
+	Observer SweepObserver
+}
+
+// SweepObserver is told what each scheduled sweep did. Implementations
+// must be safe for concurrent use and must not block.
+type SweepObserver interface {
+	// ObserveSweep records a sweep that completed, with its summary and
+	// the moment it finished.
+	ObserveSweep(sum Summary, completedAt time.Time)
+	// ObserveSweepError records a sweep that could not work out what to
+	// refresh, such as when the RPC endpoint or the store was down.
+	ObserveSweepError()
 }
 
 // Refresher runs periodic sweeps over the registry.
 type Refresher struct {
-	reg      Registry
-	interval time.Duration
-	timeout  time.Duration
-	notifier Notifier
-	log      *slog.Logger
-	now      func() time.Time
-	wait     func(context.Context, time.Duration) error
+	reg                Registry
+	interval           time.Duration
+	timeout            time.Duration
+	notifier           Notifier
+	broker             *Broker
+	subscriptionClient *http.Client
+	log                *slog.Logger
+	now                func() time.Time
+	wait               func(context.Context, time.Duration) error
+
+	events         stellar.UpdateFollower
+	eventsInterval time.Duration
+
+	observer SweepObserver
 
 	mu        sync.Mutex
 	lastSweep *SweepRecord
@@ -81,16 +126,32 @@ func New(reg Registry, opts Options) (*Refresher, error) {
 	if wait == nil {
 		wait = waitContext
 	}
+	eventsInterval := opts.EventsInterval
+	if eventsInterval <= 0 {
+		eventsInterval = defaultEventsInterval
+	}
+	broker := opts.Broker
+	if broker == nil {
+		broker = NewBroker(BrokerOptions{})
+	}
 	return &Refresher{
-		reg:      reg,
-		interval: opts.Interval,
-		timeout:  opts.Timeout,
-		notifier: opts.Notifier,
-		log:      log,
-		now:      now,
-		wait:     wait,
+		events:             opts.Events,
+		eventsInterval:     eventsInterval,
+		reg:                reg,
+		interval:           opts.Interval,
+		timeout:            opts.Timeout,
+		notifier:           opts.Notifier,
+		broker:             broker,
+		subscriptionClient: opts.SubscriptionClient,
+		log:                log,
+		now:                now,
+		wait:               wait,
+		observer:           opts.Observer,
 	}, nil
 }
+
+// Broker returns the in-process upgrade broker this refresher publishes to.
+func (r *Refresher) Broker() *Broker { return r.broker }
 
 // SweepRecord is what the most recent completed sweep did and when it
 // finished. Serve reports it at GET /api/stats; it is deliberately in
@@ -122,6 +183,8 @@ type Summary struct {
 	// Busy is how many were not attempted because the registry was at its
 	// concurrency limit. They stay stale, so the next sweep picks them up.
 	Busy int `json:"busy"`
+	// Skipped is how many contracts were not reached because rate limiting stopped the sweep.
+	Skipped int `json:"skipped"`
 	// Missing is how many are no longer on the network. They are not
 	// failures: the registry keeps what it knows about them, and says when
 	// they went away.
@@ -135,6 +198,19 @@ type Summary struct {
 func (r *Refresher) Run(ctx context.Context) error {
 	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()
+
+	if r.events != nil {
+		followCtx, stopFollowing := context.WithCancel(ctx)
+		followed := make(chan struct{})
+		go func() {
+			defer close(followed)
+			r.FollowEvents(followCtx)
+		}()
+		defer func() {
+			stopFollowing()
+			<-followed
+		}()
+	}
 
 	for {
 		r.sweepAndLog(ctx)
@@ -152,7 +228,10 @@ func (r *Refresher) sweepAndLog(ctx context.Context) {
 	sum, err := r.Sweep(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			r.log.WarnContext(ctx, "refresh sweep failed", "error", err)
+			r.log.WarnContext(ctx, "refresh sweep failed")
+			if r.observer != nil {
+				r.observer.ObserveSweepError()
+			}
 		}
 		return
 	}
@@ -161,6 +240,9 @@ func (r *Refresher) sweepAndLog(ctx context.Context) {
 	r.mu.Lock()
 	r.lastSweep = &record
 	r.mu.Unlock()
+	if r.observer != nil {
+		r.observer.ObserveSweep(sum, record.CompletedAt)
+	}
 
 	r.log.InfoContext(ctx, "refresh sweep complete",
 		"checked", sum.Checked,
@@ -168,6 +250,8 @@ func (r *Refresher) sweepAndLog(ctx context.Context) {
 		"missing", sum.Missing,
 		"failed", sum.Failed,
 		"took", r.now().Sub(start).Round(time.Millisecond),
+		"busy", sum.Busy,
+		"skipped", sum.Skipped,
 	)
 }
 
@@ -219,6 +303,8 @@ func (r *Refresher) sweep(ctx context.Context, all bool) (Summary, error) {
 	remainder := int64(r.interval % time.Duration(count))
 	var target time.Duration
 	var remainderProgress int64
+	rateLimitBackoff := initialRateLimitBackoff
+	rateLimitLogged := false
 	for i, contract := range stale {
 		if ctx.Err() != nil {
 			return sum, ctx.Err()
@@ -238,48 +324,94 @@ func (r *Refresher) sweep(ctx context.Context, all bool) (Summary, error) {
 		}
 
 		sum.Checked++
-		result, err := r.refreshOne(ctx, contract.ContractID)
-		if err != nil {
-			// A busy registry is not a failure: the contract stays stale
-			// and the next sweep tries again. Failing it would report a
-			// problem where there is none.
-			if errors.Is(err, registry.ErrBusy) {
-				sum.Busy++
-				r.log.DebugContext(ctx, "refresh deferred, registry busy",
-					"contract_id", contract.ContractID, "network", network)
-				continue
+		var result *registry.Result
+		var rateLimitRetries int
+		for {
+			result, err = r.refreshOne(ctx, contract.ContractID)
+			if !errors.Is(err, stellar.ErrRateLimited) {
+				break
 			}
-			sum.Failed++
-			r.log.WarnContext(ctx, "refresh failed",
-				"contract_id", contract.ContractID, "network", network, "error", err)
-			continue
-		}
 
-		if result.Missing {
-			// The contract is gone from the network. That is not a
-			// failure — the registry still knows what it was — but it is
-			// worth saying once, when it happens, rather than on every
-			// sweep for as long as the contract stays away.
-			sum.Missing++
-			if contract.MissingSince == nil {
-				r.log.WarnContext(ctx, "contract no longer on the network",
-					"contract_id", contract.ContractID, "network", network,
-					"missing_since", result.Contract.MissingSince)
+			if !rateLimitLogged {
+				r.log.WarnContext(ctx, "RPC rate-limited refresh sweep; backing off",
+					"network", stellar.NetworkLogLabel(network), "delay", rateLimitBackoff)
+				rateLimitLogged = true
 			} else {
-				r.log.DebugContext(ctx, "contract still missing",
-					"contract_id", contract.ContractID, "network", network,
-					"missing_since", contract.MissingSince)
+				r.log.DebugContext(ctx, "RPC still rate-limiting refresh sweep",
+					"network", stellar.NetworkLogLabel(network),
+					"delay", rateLimitBackoff)
 			}
-			continue
-		}
 
-		if result.Changed {
-			sum.Changed++
-			r.notify(ctx, network, result)
+			if rateLimitRetries == maxRateLimitRetries {
+				sum.Failed++
+				sum.Skipped += len(stale) - i - 1
+				return sum, nil
+			}
+			if err := r.wait(ctx, rateLimitBackoff); err != nil {
+				return sum, err
+			}
+			rateLimitRetries++
+			if rateLimitBackoff < maxRateLimitBackoff {
+				rateLimitBackoff *= 2
+				if rateLimitBackoff > maxRateLimitBackoff {
+					rateLimitBackoff = maxRateLimitBackoff
+				}
+			}
 		}
+		rateLimitBackoff = initialRateLimitBackoff
+		r.recordRefresh(ctx, network, contract, result, err, &sum)
 	}
 
 	return sum, nil
+}
+
+// refreshContract refreshes one contract and records the outcome in sum:
+// the counters and the log line a sweep and the event follower share.
+func (r *Refresher) refreshContract(ctx context.Context, network string, contract store.Contract, sum *Summary) {
+	sum.Checked++
+	result, err := r.refreshOne(ctx, contract.ContractID)
+	r.recordRefresh(ctx, network, contract, result, err, sum)
+}
+
+// recordRefresh records the outcome of refreshing one contract in sum: the
+// counters and the log line a sweep and the event follower share. The caller
+// has already counted the contract as checked.
+func (r *Refresher) recordRefresh(ctx context.Context, network string, contract store.Contract, result *registry.Result, err error, sum *Summary) {
+	if err != nil {
+		// A busy registry is not a failure: the contract stays stale
+		// and the next sweep tries again. Failing it would report a
+		// problem where there is none.
+		if errors.Is(err, registry.ErrBusy) {
+			sum.Busy++
+			r.log.DebugContext(ctx, "refresh deferred, registry busy")
+			return
+		}
+		sum.Failed++
+		r.log.WarnContext(ctx, "refresh failed")
+		return
+	}
+
+	if result.Missing {
+		// The contract is gone from the network. That is not a
+		// failure — the registry still knows what it was — but it is
+		// worth saying once, when it happens, rather than on every
+		// sweep for as long as the contract stays away.
+		sum.Missing++
+		if contract.MissingSince == nil {
+			r.log.WarnContext(ctx, "contract no longer on the network",
+				"network", stellar.NetworkLogLabel(network), "missing_since", result.Contract.MissingSince)
+		} else {
+			r.log.DebugContext(ctx, "contract still missing",
+				"network", stellar.NetworkLogLabel(network),
+				"missing_since", contract.MissingSince)
+		}
+		return
+	}
+
+	if result.Changed {
+		sum.Changed++
+		r.notify(ctx, network, result)
+	}
 }
 
 // notify tells the notifier that a contract's interface changed.
@@ -288,10 +420,6 @@ func (r *Refresher) sweep(ctx context.Context, all bool) (Summary, error) {
 // keep the registry up to date, and how fast a receiver reads about it is
 // the receiver's business.
 func (r *Refresher) notify(ctx context.Context, network string, result *registry.Result) {
-	if r.notifier == nil {
-		return
-	}
-
 	change := Change{
 		ContractID:   result.Contract.ContractID,
 		Network:      network,
@@ -301,10 +429,88 @@ func (r *Refresher) notify(ctx context.Context, network string, result *registry
 		ChangedAt:    r.now().UTC(),
 	}
 
-	if err := r.notifier.Notify(ctx, change); err != nil {
-		r.log.WarnContext(ctx, "refresh webhook failed",
-			"contract_id", change.ContractID, "network", network, "error", err)
+	if r.broker != nil {
+		_ = r.broker.Notify(ctx, change)
 	}
+	r.notifySubscribers(ctx, change)
+	if r.notifier == nil {
+		return
+	}
+
+	if err := r.notifier.Notify(ctx, change); err != nil {
+		r.log.WarnContext(ctx, "refresh webhook failed")
+	}
+}
+
+// subscriptionDeliveryWorkers bounds how many subscription webhooks one
+// upgrade is delivered to at the same time. A slow receiver therefore costs a
+// worker, not the whole sweep.
+const subscriptionDeliveryWorkers = 8
+
+// notifySubscribers delivers a change to every active subscription on the
+// change's network that covers the contract, signed with the subscription's
+// secret. Deliveries run through a bounded worker pool so one slow receiver
+// does not serialize the rest; a failed delivery is logged like the global
+// webhook's.
+func (r *Refresher) notifySubscribers(ctx context.Context, change Change) {
+	db := r.reg.Store()
+	items, err := db.ListSubscriptions(ctx)
+	if err != nil {
+		r.log.WarnContext(ctx, "listing webhook subscriptions failed")
+		return
+	}
+
+	var subs []*store.Subscription
+	for _, item := range items {
+		if !item.Active || item.Network != change.Network {
+			continue
+		}
+		sub, err := db.GetSubscription(ctx, item.ID)
+		if err != nil {
+			r.log.WarnContext(ctx, "reading webhook subscription failed")
+			continue
+		}
+		if !slices.Contains(sub.ContractIDs, change.ContractID) {
+			continue
+		}
+		subs = append(subs, sub)
+	}
+	if len(subs) == 0 {
+		return
+	}
+
+	jobs := make(chan *store.Subscription, len(subs))
+	for _, sub := range subs {
+		jobs <- sub
+	}
+	close(jobs)
+
+	workers := min(subscriptionDeliveryWorkers, len(subs))
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for sub := range jobs {
+				err := deliverWebhook(ctx, sub.URL, sub.ID, change, r.now, r.log, r.subscriptionClient, 0)
+				if err == nil {
+					continue
+				}
+				if errors.Is(err, errWebhookGone) {
+					if markErr := db.MarkSubscriptionInactive(ctx, sub.ID); markErr != nil {
+						r.log.WarnContext(ctx, "marking webhook subscription inactive failed",
+							"contract_id", change.ContractID)
+					} else {
+						r.log.InfoContext(ctx, "webhook subscription marked inactive",
+							"contract_id", change.ContractID)
+					}
+					continue
+				}
+				r.log.WarnContext(ctx, "subscription webhook failed")
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func waitContext(ctx context.Context, delay time.Duration) error {

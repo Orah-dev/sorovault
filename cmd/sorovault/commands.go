@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -25,7 +26,11 @@ import (
 )
 
 func newAddCmd() *cobra.Command {
-	var asJSON bool
+	var (
+		asJSON   bool
+		fromFile string
+		name     string
+	)
 
 	cmd := &cobra.Command{
 		Use:   "add <contract_id>...",
@@ -35,15 +40,47 @@ embedded in it, and store the result.
 
 Adding a contract that is already registered is not an error: it re-checks
 the contract against the network and records a new interface version if the
-contract has been upgraded since it was last seen.`,
-		Args: cobra.MinimumNArgs(1),
+contract has been upgraded since it was last seen.
+
+--name gives a single contract a display name, which the browse UI shows and
+search matches. Adding again without --name keeps the existing name.`,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 && fromFile == "" {
+				return fmt.Errorf("at least one contract ID is required, or use --from-file")
+			}
+			if cmd.Flags().Changed("name") && (len(args) != 1 || fromFile != "") {
+				return fmt.Errorf("--name applies to a single contract; pass exactly one contract ID and no --from-file")
+			}
+			return nil
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			contractIDs, err := loadContractIDs(args, fromFile, cmd.InOrStdin())
+			if err != nil {
+				return err
+			}
+			if len(contractIDs) == 0 {
+				return fmt.Errorf("no contract IDs found")
+			}
+			if name != "" && len(contractIDs) > 1 {
+				return fmt.Errorf("--name can only be used when adding a single contract")
+			}
+			if cmd.Flags().Changed("name") {
+				normalized, err := registry.NormalizeName(name)
+				if err != nil {
+					return err
+				}
+				if normalized == "" {
+					return fmt.Errorf("--name must not be empty")
+				}
+				name = normalized
+			}
+
 			return withApp(cmd.Context(), func(ctx context.Context, a *app) error {
 				var failed int
 
-				for _, contractID := range args {
+				for _, contractID := range contractIDs {
 					fetchCtx, cancel := a.fetchContext(ctx)
-					result, err := a.registry.Register(fetchCtx, contractID)
+					result, err := a.registry.RegisterNamed(fetchCtx, contractID, name)
 					cancel()
 
 					if err != nil {
@@ -62,7 +99,7 @@ contract has been upgraded since it was last seen.`,
 				}
 
 				if failed > 0 {
-					return fmt.Errorf("%w: %d of %d contract(s) failed", errPrinted, failed, len(args))
+					return fmt.Errorf("%w: %d of %d contract(s) failed", errPrinted, failed, len(contractIDs))
 				}
 				return nil
 			})
@@ -70,7 +107,54 @@ contract has been upgraded since it was last seen.`,
 	}
 
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit the full result as JSON")
+	cmd.Flags().StringVar(&fromFile, "from-file", "", "read contract IDs from a file (one per line; use - for stdin)")
+	cmd.Flags().StringVar(&name, "name", "", fmt.Sprintf("display name for the contract (single contract only; at most %d characters)", registry.MaxNameLength))
 	return cmd
+}
+
+func loadContractIDs(args []string, path string, input io.Reader) ([]string, error) {
+	ids := append([]string(nil), args...)
+	if path == "" {
+		return dedupeIDs(ids), nil
+	}
+
+	reader := input
+	if path != "-" {
+		// #nosec G304 -- the CLI operator explicitly selects this input file.
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, fmt.Errorf("opening contract ID file %s: %w", path, err)
+		}
+		defer func() { _ = file.Close() }()
+		reader = file
+	}
+
+	scanner := bufio.NewScanner(reader)
+	for scanner.Scan() {
+		line, _, _ := strings.Cut(scanner.Text(), "#")
+		if id := strings.TrimSpace(line); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("reading contract ID file %s: %w", path, err)
+	}
+	return dedupeIDs(ids), nil
+}
+
+// dedupeIDs removes repeated contract IDs while preserving first-seen order,
+// so passing the same contract twice does not fetch it twice.
+func dedupeIDs(ids []string) []string {
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
 }
 
 func newRemoveCmd() *cobra.Command {
@@ -99,6 +183,13 @@ the command asks for confirmation before deleting anything.`,
 					if net, err = a.registry.Network(ctx); err != nil {
 						return err
 					}
+				}
+
+				// Check the contract is registered before asking for
+				// confirmation: prompting to delete something that does not
+				// exist only wastes the operator's answer.
+				if _, err := a.registry.Store().GetContract(ctx, net, contractID); err != nil {
+					return err
 				}
 
 				if !yes {
@@ -235,10 +326,11 @@ it works when the network is unavailable.`,
 			}
 
 			return withStore(cmd.Context(), func(ctx context.Context, s store.Store) error {
-				if err := s.Import(ctx, &snapshot, merge); err != nil {
+				sum, err := s.Import(ctx, &snapshot, merge)
+				if err != nil {
 					return err
 				}
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "imported %d contract(s)\n", len(snapshot.Contracts))
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "imported %d contract(s), skipped %d already present\n", sum.Added, sum.Skipped)
 				return nil
 			})
 		},
@@ -257,8 +349,9 @@ func printSweepSummary(w io.Writer, sum refresher.Summary) {
 
 func newRefreshCmd() *cobra.Command {
 	var (
-		asJSON bool
-		all    bool
+		asJSON   bool
+		all      bool
+		fromFile string
 	)
 
 	cmd := &cobra.Command{
@@ -276,17 +369,29 @@ contract costs a single RPC round trip: the module is only downloaded once
 its hash is known to differ.`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if all {
-				if len(args) > 0 {
-					return fmt.Errorf("--all refreshes every contract and cannot be combined with contract IDs")
+				if len(args) > 0 || fromFile != "" {
+					return fmt.Errorf("--all refreshes every contract and cannot be combined with contract IDs or --from-file")
 				}
 				return nil
 			}
-			if len(args) == 0 {
-				return fmt.Errorf("at least one contract ID is required, or use --all")
+			if len(args) == 0 && fromFile == "" {
+				return fmt.Errorf("at least one contract ID is required, or use --from-file or --all")
 			}
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			contractIDs := args
+			if !all {
+				var err error
+				contractIDs, err = loadContractIDs(args, fromFile, cmd.InOrStdin())
+				if err != nil {
+					return err
+				}
+				if len(contractIDs) == 0 {
+					return fmt.Errorf("no contract IDs found")
+				}
+			}
+
 			if all {
 				return withApp(cmd.Context(), func(ctx context.Context, a *app) error {
 					interval := a.cfg.RefreshInterval
@@ -328,7 +433,7 @@ its hash is known to differ.`,
 			return withApp(cmd.Context(), func(ctx context.Context, a *app) error {
 				var failed int
 
-				for _, contractID := range args {
+				for _, contractID := range contractIDs {
 					fetchCtx, cancel := a.fetchContext(ctx)
 					result, err := a.registry.Refresh(fetchCtx, contractID)
 					cancel()
@@ -360,7 +465,7 @@ its hash is known to differ.`,
 				}
 
 				if failed > 0 {
-					return fmt.Errorf("%w: %d of %d contract(s) failed", errPrinted, failed, len(args))
+					return fmt.Errorf("%w: %d of %d contract(s) failed", errPrinted, failed, len(contractIDs))
 				}
 				return nil
 			})
@@ -369,6 +474,7 @@ its hash is known to differ.`,
 
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit the full result as JSON")
 	cmd.Flags().BoolVar(&all, "all", false, "run one sweep over every contract on the network")
+	cmd.Flags().StringVar(&fromFile, "from-file", "", "read contract IDs from a file (one per line; use - for stdin)")
 	registerContractIDCompletion(cmd, "all")
 	return cmd
 }
@@ -419,6 +525,9 @@ func newListCmd() *cobra.Command {
 					status := ""
 					if c.MissingSince != nil {
 						status = "missing"
+					}
+					if c.Verified() {
+						status = strings.TrimSpace(status + " verified")
 					}
 					_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
 						c.ContractID, c.Network, truncate(c.CurrentWasmHash, 12),
@@ -563,6 +672,7 @@ func newCodegenCmd() *cobra.Command {
 		wasmHash    string
 		lang        string
 		output      string
+		withZod     bool
 		asPackage   bool
 		packageName string
 		pkgVersion  string
@@ -576,24 +686,38 @@ func newCodegenCmd() *cobra.Command {
 The client is generated from what SoroVault already holds, so no network
 access is needed. --wasm-hash generates against a superseded version.
 
-Supported formats are TypeScript (ts) and Markdown (md). With --package the
-output is a complete npm package: the client under src/, a package.json that
-pins @stellar/stellar-sdk and buffer as peer dependencies, a tsconfig.json
+Supported formats are TypeScript (ts), Go (go), Python (py), Markdown (md)
+and example argument lists (examples): one example argument object per
+function, keyed by function name. With --lang go the output is a Go client
+that builds on github.com/stellar/go-stellar-sdk, one method per function
+returning an invocation operation; --name sets its package name. With
+--lang py the output is a Python client that builds on stellar-sdk, one
+method per function returning the SDK's AssembledTransaction. With --package
+the output is a complete npm package: the client under src/, a package.json
+that pins @stellar/stellar-sdk and buffer as peer dependencies, a tsconfig.json
 and a README, ready to publish or install from a tarball.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if lang != "ts" && lang != "typescript" && lang != "md" && lang != "markdown" {
-				return fmt.Errorf("unsupported --lang %q (supported: ts, md)", lang)
+			if lang != "ts" && lang != "typescript" && lang != "md" && lang != "markdown" &&
+				lang != "examples" && lang != "go" && lang != "golang" && lang != "py" && lang != "python" {
+				return fmt.Errorf("unsupported --lang %q (supported: ts, go, py, md, examples)", lang)
 			}
 			if asPackage {
-				if lang == "md" || lang == "markdown" {
-					return fmt.Errorf("--package writes a TypeScript package, so --lang md cannot be packaged")
+				if lang == "md" || lang == "markdown" || lang == "go" || lang == "golang" ||
+					lang == "py" || lang == "python" {
+					return fmt.Errorf("--package writes a TypeScript package, so --lang %s cannot be packaged", lang)
+				}
+				if lang == "examples" {
+					return fmt.Errorf("--package writes a TypeScript package, so --lang examples cannot be packaged")
 				}
 				if strings.TrimSpace(packageName) == "" {
 					return fmt.Errorf("--package needs --name: the npm package name to publish")
 				}
 			} else if pkgVersion != "" {
 				return fmt.Errorf("--package-version only applies to --package")
+			}
+			if withZod && lang != "ts" && lang != "typescript" {
+				return fmt.Errorf("--zod generates TypeScript schemas, so it needs --lang ts")
 			}
 
 			return withApp(cmd.Context(), func(ctx context.Context, a *app) error {
@@ -614,12 +738,14 @@ and a README, ready to publish or install from a tarball.`,
 					ContractID: stored.ContractID,
 					Network:    stored.Network,
 					WasmHash:   stored.WasmHash,
+					WithZod:    withZod,
 				}
 
 				if asPackage {
 					files, err := codegen.Package(stored.Interface, src, codegen.PackageOptions{
 						Name:    packageName,
 						Version: pkgVersion,
+						WithZod: withZod,
 					})
 					if err != nil {
 						return err
@@ -643,9 +769,22 @@ and a README, ready to publish or install from a tarball.`,
 				}
 
 				var source string
-				if lang == "md" || lang == "markdown" {
+				switch lang {
+				case "md", "markdown":
 					source, err = codegen.Markdown(stored.Interface, src)
-				} else {
+				case "go", "golang":
+					pkg := strings.TrimSpace(packageName)
+					if pkg == "" {
+						pkg = "contract"
+					}
+					source, err = codegen.Go(stored.Interface, src, pkg)
+				case "py", "python":
+					source, err = codegen.Python(stored.Interface, src)
+				case "examples":
+					var body []byte
+					body, err = codegen.Examples(stored.Interface, src)
+					source = string(body)
+				default:
 					source, err = codegen.TypeScript(stored.Interface, src)
 				}
 				if err != nil {
@@ -667,10 +806,11 @@ and a README, ready to publish or install from a tarball.`,
 
 	cmd.Flags().StringVar(&network, "network", "", "network to read from (default: the network RPC_URL serves)")
 	cmd.Flags().StringVar(&wasmHash, "wasm-hash", "", "generate for a specific version instead of the current one")
-	cmd.Flags().StringVar(&lang, "lang", "ts", "output format (ts or md)")
+	cmd.Flags().StringVar(&lang, "lang", "ts", "output format (ts, go, py, md or examples)")
+	cmd.Flags().BoolVar(&withZod, "zod", false, "append Zod schemas to the TypeScript output (ts only)")
 	cmd.Flags().StringVarP(&output, "output", "o", "", "write to this file, or this directory with --package")
 	cmd.Flags().BoolVar(&asPackage, "package", false, "write a complete npm package instead of one file")
-	cmd.Flags().StringVar(&packageName, "name", "", "npm package name for --package (@scope/name)")
+	cmd.Flags().StringVar(&packageName, "name", "", "npm package name for --package (@scope/name), or Go package name for --lang go")
 	cmd.Flags().StringVar(&pkgVersion, "package-version", "", "version for --package (default: derived from the WASM hash)")
 	registerContractIDCompletion(cmd)
 	registerNetworkCompletion(cmd)
@@ -691,7 +831,11 @@ func newMigrateCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "migrate",
 		Short: "Apply pending database migrations",
-		Args:  cobra.NoArgs,
+		Long: `Apply pending database migrations.
+
+Run "sorovault migrate status" to see what is applied and what is pending
+without applying anything.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			databaseURL, err := requireDatabaseURL()
 			if err != nil {
@@ -714,13 +858,234 @@ func newMigrateCmd() *cobra.Command {
 			return nil
 		},
 	}
+
+	cmd.AddCommand(newMigrateStatusCmd(migrateStatusDepsFromEnv))
 	return cmd
+}
+
+// migrateStatusDeps are the things a migration status run talks to. They are
+// injected so the command can be exercised without a database.
+type migrateStatusDeps struct {
+	// Version reports the migration version the database has applied, and
+	// whether the database is marked dirty.
+	Version func(ctx context.Context) (version uint, dirty bool, err error)
+	// Migrations lists the migrations embedded in the binary, oldest first.
+	Migrations func(ctx context.Context) ([]store.Migration, error)
+}
+
+// migrateStatusDepsFromEnv builds the status command's dependencies from the
+// environment.
+func migrateStatusDepsFromEnv() (migrateStatusDeps, error) {
+	databaseURL, err := requireDatabaseURL()
+	if err != nil {
+		return migrateStatusDeps{}, err
+	}
+
+	return migrateStatusDeps{
+		// golang-migrate is the same source of truth the migrate command
+		// applies, so the two cannot disagree about where the database is.
+		// Opening a database through it creates the version table if the
+		// database has none, which is the one thing a status run may write.
+		Version: func(context.Context) (uint, bool, error) {
+			return store.MigrationVersion(databaseURL)
+		},
+		Migrations: func(context.Context) ([]store.Migration, error) {
+			return store.EmbeddedMigrations()
+		},
+	}, nil
+}
+
+// migrateStatusReport is what a status run found, in the form the --json
+// flag emits.
+type migrateStatusReport struct {
+	// Current is the migration version the database has applied.
+	Current uint `json:"current_version"`
+	// Latest is the highest migration version embedded in this binary.
+	Latest uint `json:"latest_version"`
+	// Dirty says whether the database is marked dirty.
+	Dirty bool `json:"dirty"`
+	// Pending lists the migrations the database has not applied, oldest
+	// first. It is empty rather than null when there are none.
+	Pending []migrationStatusItem `json:"pending"`
+	// Message says what the report means and what to do about it, so a
+	// reader of the JSON is told what a reader of the text report is.
+	Message string `json:"message"`
+}
+
+// migrationStatusItem is one migration in a status report.
+type migrationStatusItem struct {
+	// Version is the migration's version number.
+	Version uint `json:"version"`
+	// Name is the migration's name.
+	Name string `json:"name"`
+}
+
+// The wording of the report. The text form and the JSON form both come
+// from here, so they cannot describe the same state differently.
+const (
+	// dirtyState says what a dirty database means.
+	dirtyState = "the database is marked dirty: a migration failed partway and the schema is in an unknown state"
+	// dirtyAdvice says what to do about a dirty database.
+	dirtyAdvice = "the pending migrations cannot be applied until the schema is repaired: " +
+		"fix the schema by hand, then set the version with the golang-migrate CLI " +
+		"(`migrate -path migrations -database \"$DATABASE_URL\" force <version>`) before applying migrations again"
+	// upToDate says the database has every migration this binary carries.
+	upToDate = "the database is up to date"
+)
+
+// statusMessage summarises the report in one line: what state the database
+// is in, and what to do about it.
+//
+// The text report says the same in more than one line where a terminal
+// reads better.
+func statusMessage(report migrateStatusReport) string {
+	switch {
+	case report.Dirty:
+		return dirtyState + "; " + dirtyAdvice
+
+	case len(report.Pending) > 0:
+		return fmt.Sprintf("%d migration(s) pending; run `sorovault migrate` to apply them", len(report.Pending))
+
+	case report.Current > report.Latest:
+		return fmt.Sprintf("the database is at version %d, ahead of the migrations in this binary (version %d)",
+			report.Current, report.Latest)
+
+	default:
+		return upToDate
+	}
+}
+
+// newMigrateStatusCmd builds the "migrate status" command. Its dependencies
+// are injected so it can be exercised without a database.
+func newMigrateStatusCmd(depsFor func() (migrateStatusDeps, error)) *cobra.Command {
+	var asJSON bool
+
+	cmd := &cobra.Command{
+		Use:   "status",
+		Short: "Show which migrations are applied and which are pending",
+		Long: `Report the migration version the database has applied, the latest
+version embedded in this binary, and the migrations that have not been
+applied yet.
+
+No migration is applied: a status run reports and stops there.
+
+The command exits non-zero when migrations are pending, so it can gate a
+deployment.`,
+		Args: cobra.NoArgs,
+		// The report already says what is wrong, so the error only carries
+		// the summary, and main prints that rather than cobra printing it
+		// a second time.
+		SilenceErrors: true,
+		SilenceUsage:  true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			deps, err := depsFor()
+			if err != nil {
+				return err
+			}
+			return reportMigrationStatus(cmd.Context(), cmd.OutOrStdout(), deps, asJSON)
+		},
+	}
+
+	cmd.Flags().BoolVar(&asJSON, "json", false, "emit the report as JSON")
+	return cmd
+}
+
+// reportMigrationStatus works out where the database is, writes the report,
+// and fails when the database is not in a state a deployment can start from.
+func reportMigrationStatus(ctx context.Context, w io.Writer, deps migrateStatusDeps, asJSON bool) error {
+	current, dirty, err := deps.Version(ctx)
+	if err != nil {
+		return err
+	}
+
+	migrations, err := deps.Migrations(ctx)
+	if err != nil {
+		return err
+	}
+	if len(migrations) == 0 {
+		// A binary that embeds no migrations cannot say whether a database
+		// is up to date, and saying "up to date" would be a lie.
+		return errors.New("this binary embeds no migrations")
+	}
+
+	report := migrateStatusReport{
+		Current: current,
+		Dirty:   dirty,
+		Pending: []migrationStatusItem{},
+	}
+	for _, m := range migrations {
+		if m.Version > report.Latest {
+			report.Latest = m.Version
+		}
+		if m.Version > current {
+			report.Pending = append(report.Pending, migrationStatusItem{
+				Version: m.Version,
+				Name:    m.Name,
+			})
+		}
+	}
+	report.Message = statusMessage(report)
+
+	if asJSON {
+		if err := writeJSON(w, report); err != nil {
+			return err
+		}
+	} else if err := writeMigrationStatus(w, report); err != nil {
+		return err
+	}
+
+	switch {
+	case report.Dirty:
+		// A dirty database is the more urgent problem: the schema is in
+		// an unknown state, so the pending list cannot be trusted either.
+		return errors.New("the database is marked dirty and needs manual repair")
+
+	case len(report.Pending) > 0:
+		return errors.New(report.Message)
+
+	default:
+		// Nothing is pending, whether the database is at the latest version
+		// or ahead of it; the report says which of the two it is.
+		return nil
+	}
+}
+
+// writeMigrationStatus writes the human-readable report.
+func writeMigrationStatus(w io.Writer, report migrateStatusReport) error {
+	_, _ = fmt.Fprintf(w, "current version: %d\n", report.Current)
+	_, _ = fmt.Fprintf(w, "latest version:  %d\n", report.Latest)
+
+	switch {
+	case report.Dirty:
+		_, _ = fmt.Fprintf(w, "\n%s\n", dirtyState)
+		_, _ = fmt.Fprintf(w, "%s\n", dirtyAdvice)
+		return nil
+
+	case len(report.Pending) > 0:
+		_, _ = fmt.Fprintf(w, "\npending migrations:\n")
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "  VERSION\tNAME")
+		for _, m := range report.Pending {
+			_, _ = fmt.Fprintf(tw, "  %d\t%s\n", m.Version, m.Name)
+		}
+		return tw.Flush()
+
+	case report.Current > report.Latest:
+		_, _ = fmt.Fprintf(w, "\n%s\n", report.Message)
+		return nil
+
+	default:
+		_, _ = fmt.Fprintf(w, "\n%s\n", upToDate)
+		return nil
+	}
 }
 
 // doctorCheck is one thing a doctor run checks.
 type doctorCheck struct {
 	// Name identifies the check in the report.
 	Name string
+	// Timeout bounds the check. Zero means config.DefaultRPCTimeout.
+	Timeout time.Duration
 	// Run performs the check. It returns a line describing what it found,
 	// or an error if the check failed.
 	Run func(ctx context.Context) (string, error)
@@ -765,6 +1130,8 @@ type doctorDeps struct {
 	Passphrase func(ctx context.Context) (string, error)
 	// ExpectPassphrase is the network the operator configured.
 	ExpectPassphrase string
+	// Timeout bounds each check. Zero means config.DefaultRPCTimeout.
+	Timeout time.Duration
 	// Close releases whatever the dependencies hold.
 	Close func() error
 }
@@ -818,9 +1185,11 @@ is applied, and nothing is changed on the network.`,
 	return cmd
 }
 
-// doctorDepsFromEnv builds the doctor's dependencies from the environment.
+// doctorDepsFromEnv builds the doctor's dependencies from the configuration
+// source (the --config file where named, then the environment, as with
+// every other command).
 func doctorDepsFromEnv() (doctorDeps, error) {
-	cfg, err := config.Load()
+	cfg, err := config.LoadWith(configPath)
 	if err != nil {
 		return doctorDeps{}, err
 	}
@@ -854,6 +1223,7 @@ func newDoctorDeps(cfg *config.Config) (doctorDeps, error) {
 		},
 		Passphrase:       readPassphrase,
 		ExpectPassphrase: cfg.NetworkPassphrase,
+		Timeout:          cfg.RPCTimeout,
 		Close:            fetcher.Close,
 	}, nil
 }
@@ -861,9 +1231,14 @@ func newDoctorDeps(cfg *config.Config) (doctorDeps, error) {
 // doctorChecks builds the checks a doctor run performs, in the order they
 // are reported.
 func doctorChecks(deps doctorDeps) []doctorCheck {
+	timeout := deps.Timeout
+	if timeout <= 0 {
+		timeout = config.DefaultRPCTimeout
+	}
 	return []doctorCheck{
 		{
-			Name: "database",
+			Name:    "database",
+			Timeout: timeout,
 			Run: func(ctx context.Context) (string, error) {
 				if err := deps.Ping(ctx); err != nil {
 					return "", err
@@ -872,7 +1247,8 @@ func doctorChecks(deps doctorDeps) []doctorCheck {
 			},
 		},
 		{
-			Name: "migrations",
+			Name:    "migrations",
+			Timeout: timeout,
 			Run: func(ctx context.Context) (string, error) {
 				current, latest, dirty, err := deps.Migrations(ctx)
 				if err != nil {
@@ -888,7 +1264,8 @@ func doctorChecks(deps doctorDeps) []doctorCheck {
 			},
 		},
 		{
-			Name: "rpc",
+			Name:    "rpc",
+			Timeout: timeout,
 			Run: func(ctx context.Context) (string, error) {
 				passphrase, err := deps.Passphrase(ctx)
 				if err != nil {
@@ -898,7 +1275,8 @@ func doctorChecks(deps doctorDeps) []doctorCheck {
 			},
 		},
 		{
-			Name: "passphrase",
+			Name:    "passphrase",
+			Timeout: timeout,
 			Run: func(ctx context.Context) (string, error) {
 				passphrase, err := deps.Passphrase(ctx)
 				if err != nil {
@@ -920,7 +1298,13 @@ func runDoctor(ctx context.Context, checks []doctorCheck) doctorReport {
 	report := doctorReport{OK: true, Checks: make([]doctorResult, 0, len(checks))}
 
 	for _, check := range checks {
-		detail, err := check.Run(ctx)
+		timeout := check.Timeout
+		if timeout <= 0 {
+			timeout = config.DefaultRPCTimeout
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, timeout)
+		detail, err := check.Run(checkCtx)
+		cancel()
 		result := doctorResult{Name: check.Name, OK: err == nil, Detail: detail}
 		if err != nil {
 			result.Error = err.Error()
@@ -958,7 +1342,11 @@ func printRegisterResult(w io.Writer, r *registry.Result) {
 	}
 
 	_, _ = fmt.Fprintf(w, "%s %s on %s\n", r.Contract.ContractID, verb, r.Contract.Network)
+	if r.Contract.Name != "" {
+		_, _ = fmt.Fprintf(w, "  name       %s\n", r.Contract.Name)
+	}
 	_, _ = fmt.Fprintf(w, "  wasm hash  %s\n", r.Contract.CurrentWasmHash)
+	printOrigin(w, r.Contract)
 
 	if r.Interface != nil {
 		_, _ = fmt.Fprintf(w, "  functions  %d\n", len(r.Interface.Functions))
@@ -991,7 +1379,7 @@ func printInterface(w io.Writer, s *store.Spec) {
 			_, _ = fmt.Fprintf(w, "  struct %s (%d fields)\n", x.Name, len(x.Fields))
 		}
 		for _, x := range t.Unions {
-			_, _ = fmt.Fprintf(w, "  enum   %s (%d cases)\n", x.Name, len(x.Cases))
+			_, _ = fmt.Fprintf(w, "  union  %s (%d cases)\n", x.Name, len(x.Cases))
 		}
 		for _, x := range t.Enums {
 			_, _ = fmt.Fprintf(w, "  enum   %s (%d cases, u32)\n", x.Name, len(x.Cases))
@@ -1061,9 +1449,15 @@ func printFunction(w io.Writer, fn model.Function) {
 }
 
 // writeJSON emits an indented JSON document followed by a newline.
+//
+// HTML escaping is off: this JSON is read by other programs, not embedded
+// in a page, and escaping would turn a placeholder like <version> into
+// \u003cversion\u003e, which is harder to read in a terminal and no safer
+// once parsed.
 func writeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
 	return enc.Encode(v)
 }
 
