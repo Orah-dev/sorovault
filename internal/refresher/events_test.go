@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/soroworks/sorovault/internal/refresher"
+	"github.com/soroworks/sorovault/internal/registry"
 	"github.com/soroworks/sorovault/internal/stellar"
 )
 
@@ -42,7 +43,14 @@ func (f *fixture) eventRefresher(t *testing.T, notifier refresher.Notifier) *ref
 // follower, so a test can watch what the event loop alone asks of it.
 func (f *fixture) eventRefresherWith(t *testing.T, notifier refresher.Notifier, events stellar.UpdateFollower) *refresher.Refresher {
 	t.Helper()
-	r, err := refresher.New(f.reg, refresher.Options{
+	return f.eventRefresherOn(t, f.reg, notifier, events)
+}
+
+// eventRefresherOn builds an event follower over a custom registry, so a test
+// can observe the refreshes the event loop performs.
+func (f *fixture) eventRefresherOn(t *testing.T, reg refresher.Registry, notifier refresher.Notifier, events stellar.UpdateFollower) *refresher.Refresher {
+	t.Helper()
+	r, err := refresher.New(reg, refresher.Options{
 		Interval:       interval,
 		Logger:         f.log,
 		Notifier:       notifier,
@@ -255,6 +263,8 @@ func TestPollEventsWithoutASource(t *testing.T) {
 
 // failingFollower fails every ExecutableUpdates call while failing is set,
 // guarded by a mutex so a test can flip it while FollowEvents is running.
+// The lock is held across the underlying call so setFailing waits for any
+// in-flight poll, which keeps failures and upgrades from overlapping.
 type failingFollower struct {
 	stellar.UpdateFollower
 	mu        sync.Mutex
@@ -287,16 +297,24 @@ func (f *failingFollower) setFailing(v bool) {
 	f.mu.Unlock()
 }
 
+// signallingRegistry closes refreshed once the first refresh completes. Tests
+// use it to wait for the initial resync sweep before changing the network.
+type signallingRegistry struct {
+	*registry.Registry
+	once      sync.Once
+	refreshed chan struct{}
+}
+
+func (s *signallingRegistry) Refresh(ctx context.Context, contractID string) (*registry.Result, error) {
+	res, err := s.Registry.Refresh(ctx, contractID)
+	s.once.Do(func() { close(s.refreshed) })
+	return res, err
+}
+
 func (f *failingFollower) failedCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
-}
-
-func (f *failingFollower) successfulCalls() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.successes
 }
 
 func TestFollowEvents(t *testing.T) {
@@ -318,7 +336,8 @@ func TestFollowEvents(t *testing.T) {
 			f := newFixture(t)
 			notifier := &recordingNotifier{}
 			follower := &failingFollower{UpdateFollower: f.fake}
-			r := f.eventRefresherWith(t, notifier, follower)
+			reg := &signallingRegistry{Registry: f.reg, refreshed: make(chan struct{})}
+			r := f.eventRefresherOn(t, reg, notifier, follower)
 
 			id := contractID(t, 1)
 			f.register(t, id, "v1")
@@ -336,11 +355,14 @@ func TestFollowEvents(t *testing.T) {
 				return err == nil
 			}, 5*time.Second, 5*time.Millisecond, "the follower establishes its position")
 
-			// The position is saved before the initial sweep runs. Wait for
-			// that sweep to finish and the loop to start polling, or the
-			// sweep can still pick up the upgrade while the source fails.
-			require.Eventually(t, func() bool { return follower.successfulCalls() >= 1 },
-				5*time.Second, 5*time.Millisecond, "the follower starts reading updates after its initial sweep")
+			// Wait for the resync sweep to finish refreshing the registered
+			// contract. Otherwise the sweep could pick up the upgrade itself
+			// and notify while the source is supposed to be failing.
+			select {
+			case <-reg.refreshed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the follower did not finish its initial sweep")
+			}
 
 			if tt.failFirst {
 				follower.setFailing(true)

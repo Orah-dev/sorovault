@@ -183,6 +183,8 @@ type Summary struct {
 	// Busy is how many were not attempted because the registry was at its
 	// concurrency limit. They stay stale, so the next sweep picks them up.
 	Busy int `json:"busy"`
+	// Skipped is how many contracts were not reached because rate limiting stopped the sweep.
+	Skipped int `json:"skipped"`
 	// Missing is how many are no longer on the network. They are not
 	// failures: the registry keeps what it knows about them, and says when
 	// they went away.
@@ -248,6 +250,8 @@ func (r *Refresher) sweepAndLog(ctx context.Context) {
 		"missing", sum.Missing,
 		"failed", sum.Failed,
 		"took", r.now().Sub(start).Round(time.Millisecond),
+		"busy", sum.Busy,
+		"skipped", sum.Skipped,
 	)
 }
 
@@ -340,6 +344,7 @@ func (r *Refresher) sweep(ctx context.Context, all bool) (Summary, error) {
 
 			if rateLimitRetries == maxRateLimitRetries {
 				sum.Failed++
+				sum.Skipped += len(stale) - i - 1
 				return sum, nil
 			}
 			if err := r.wait(ctx, rateLimitBackoff); err != nil {
@@ -487,9 +492,21 @@ func (r *Refresher) notifySubscribers(ctx context.Context, change Change) {
 		go func() {
 			defer wg.Done()
 			for sub := range jobs {
-				if err := deliverWebhook(ctx, sub.URL, sub.ID, change, r.now, r.log, r.subscriptionClient, 0); err != nil {
-					r.log.WarnContext(ctx, "subscription webhook failed")
+				err := deliverWebhook(ctx, sub.URL, sub.ID, change, r.now, r.log, r.subscriptionClient, 0)
+				if err == nil {
+					continue
 				}
+				if errors.Is(err, errWebhookGone) {
+					if markErr := db.MarkSubscriptionInactive(ctx, sub.ID); markErr != nil {
+						r.log.WarnContext(ctx, "marking webhook subscription inactive failed",
+							"contract_id", change.ContractID)
+					} else {
+						r.log.InfoContext(ctx, "webhook subscription marked inactive",
+							"contract_id", change.ContractID)
+					}
+					continue
+				}
+				r.log.WarnContext(ctx, "subscription webhook failed")
 			}
 		}()
 	}
